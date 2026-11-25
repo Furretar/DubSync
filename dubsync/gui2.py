@@ -8,7 +8,7 @@ import time
 import traceback
 
 from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF, QSize, QEvent, QRect, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QFont, QPalette, QPolygonF
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QPalette, QPolygonF, QIcon
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QCheckBox,
@@ -178,36 +178,14 @@ class DropList(QListWidget):
             super().keyPressEvent(e)
 
 
-class _TrashDelegate(QStyledItemDelegate):
-    """Track list items with a trash icon at the right (only when there are 2+ tracks)."""
-
-    def __init__(self, combo):
-        super().__init__(combo)
-        self.combo = combo
-
-    def paint(self, painter, option, index):
-        super().paint(painter, option, index)
-        if self.combo.has_trash(index.row()):
-            r = self.combo.trash_rect(option.rect)
-            icon = self.combo.style().standardIcon(QStyle.SP_TrashIcon)
-            if icon.isNull():
-                painter.setPen(BAD); painter.drawText(r, Qt.AlignCenter, "✕")
-            else:
-                icon.paint(painter, r)
-
-
 class TrackCombo(QComboBox):
-    """Track 1, Track 2, ... with "+ Add track" as the last item and a trash icon beside each
-    track when there are at least two."""
+    """Track 1, Track 2, ... with "+ Add track" as the last item."""
     addRequested = Signal()
-    removeRequested = Signal(int)
     ADD = "+ Add track"
 
     def __init__(self):
         super().__init__()
         self.setMinimumWidth(200)
-        self.setItemDelegate(_TrashDelegate(self))
-        self.view().viewport().installEventFilter(self)
         self.activated.connect(lambda i: self.addRequested.emit() if i == self.n_tracks() else None)
 
     def n_tracks(self):
@@ -219,24 +197,6 @@ class TrackCombo(QComboBox):
         self.addItems([f"Track {k + 1}" for k in range(n)] + [self.ADD])
         self.setCurrentIndex(max(0, min(current, n - 1)))
         self.blockSignals(False)
-
-    def has_trash(self, row):
-        return self.n_tracks() >= 2 and 0 <= row < self.n_tracks()
-
-    @staticmethod
-    def trash_rect(r):
-        return QRect(r.right() - 24, r.top() + (r.height() - 16) // 2, 16, 16)
-
-    def eventFilter(self, obj, ev):
-        if ev.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
-            pos = ev.position().toPoint()
-            idx = self.view().indexAt(pos)
-            if idx.isValid() and self.has_trash(idx.row()) and self.trash_rect(self.view().visualRect(idx)).contains(pos):
-                if ev.type() == QEvent.MouseButtonRelease:
-                    self.hidePopup()
-                    self.removeRequested.emit(idx.row())
-                return True
-        return super().eventFilter(obj, ev)
 
 
 TOP_LANGUAGES = ["eng", "jpn", "zho", "kor", "spa", "fra", "deu", "por", "ita", "rus"]
@@ -549,8 +509,10 @@ class Main(QMainWindow):
         self.dub_pick = TrackCombo()
         self.dub_pick.currentIndexChanged.connect(lambda i: self._load_dub(i) if i < self.dub_pick.n_tracks() else None)
         self.dub_pick.addRequested.connect(self.add_dub)
-        self.dub_pick.removeRequested.connect(self.remove_dub)
-        top.addWidget(self.dub_pick); top.addStretch(1)
+        self.dub_trash = QPushButton(); self.dub_trash.setObjectName("icon")
+        self.dub_trash.setIcon(QIcon(os.path.join(ICONS, "trash.svg"))); self.dub_trash.setToolTip("Remove this track")
+        self.dub_trash.clicked.connect(lambda: self.remove_dub(self.dub_pick.currentIndex()))
+        top.addWidget(self.dub_pick); top.addWidget(self.dub_trash); top.addStretch(1)
         self.dub_bar = FolderBar("Dub audio / video")
         self.dub_bar.changed.connect(lambda t: self._dub_set("folder", t, rescan=True))
         self.track_name = QLineEdit()
@@ -624,6 +586,7 @@ class Main(QMainWindow):
         bv.addStretch(1)
         ph.addLayout(lv, 1); ph.addLayout(rv, 1); ph.addLayout(bv)
         v.addLayout(top); v.addWidget(card(hint, g)); v.addWidget(self.sub_panel, 1)
+        v.addStretch(0)      # keeps the settings at the top while the file lists are hidden
         return w
 
     # ---------------- Sync & Mux
@@ -740,6 +703,7 @@ class Main(QMainWindow):
         if not self.p.dubs:
             return
         self.dub_pick.set_tracks(len(self.p.dubs), i)
+        self.dub_trash.setVisible(len(self.p.dubs) >= 2)
         d = self.cur_dub()
         self.lang_box.set_code(d.lang)
         self.audio_mode.blockSignals(True); self.audio_mode.setCurrentIndex(1 if d.audio_mode == "track" else 0)
