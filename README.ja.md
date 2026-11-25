@@ -13,7 +13,6 @@ DubSync は Hardsub-Extract-OCR の後継です。できることは2つあり�
 
 主な用途は、MPVacious での辞書引きと subs2srs のための中国語字幕づくりです。
 完成した字幕のアーカイブ：https://github.com/Furretar/Mandarin-Subtitles-Archive
-以前の VideoSubFinder を使う方法は [`legacy/`](legacy/) に残してあります。
 
 ## インストール（Windows）
 
@@ -27,18 +26,17 @@ NVIDIA の GPU があると、吹替同期の Whisper の処理が速くなり�
 
 ## 焼き付け字幕の抽出
 
-動画を `PutVideosInHere/` に入れて、`PutVideosInHere/ExtractHardsubs.bat` を実行します。
-動画ごとに `PutVideosInHere/output/<動画名>.srt` ができます。SRT がすでにある動画は
-スキップするので、途中で止めてもやり直せます。
-
-ターミナルから：
+GUI で吹替の字幕のソースに焼き付け字幕を選ぶと、同期の途中で抽出されます。抽出だけを
+する場合は、ターミナルから：
 
 ```
 python tools/hsocr_batch.py 動画フォルダ 出力フォルダ --workers 3
 python -m dubsync.hsocr 動画またはフォルダ 出力フォルダ
 ```
 
-`--workers` は同時に処理する動画の数です（1本あたり CPU のスレッドを約4つ使います）。
+動画ごとに `出力フォルダ/<動画名>.srt` ができます。SRT がすでにある動画はスキップするので、
+途中で止めてもやり直せます。`--workers` は同時に処理する動画の数です（1本あたり CPU の
+スレッドを約4つ使います）。
 
 ### 仕組み
 
@@ -61,7 +59,7 @@ python -m dubsync.hsocr 動画またはフォルダ 出力フォルダ
 
 ## 吹替の同期（GUI）
 
-`02 RunDubSync.bat` を実行します。
+`DubSyncGUI.py` を実行します（ダブルクリック、または `python DubSyncGUI.py`）。
 
 - **Japanese**：映像と音声を残す側のリリースのフォルダ。
 - **Dubs**：吹替のフォルダ（複数可）。話数で自動的に対応付け、手動で変更もできます。
@@ -108,13 +106,6 @@ python -m dubsync.hsocr 動画またはフォルダ 出力フォルダ
   誤り）の可能性があります。
 
 結果は GUI の **Check** タブに表示され、各話の `report.json` に保存されます。
-
-## SUP から PNG へ
-- SUP ファイルのファイル名に特殊文字や中国語の文字を含めないでください。
-- 元のツール：https://github.com/mjuhasz/BDSup2Sub
-
-## SUB から SUP へ
-- 元のツール：https://www.videohelp.com/software/BDSup2Sub
 
 # リンク
 <a href="https://nyaa.si/user/Furretar" target="_blank">

@@ -26,7 +26,6 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="dubsync")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("gui")
-    sub.add_parser("gui1")
     for name in ("batch", "one"):
         p = sub.add_parser(name)
         p.add_argument("--ref", required=True)
@@ -46,9 +45,6 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == "gui":
         from .gui2 import main as gui_main
-        return gui_main()
-    if a.cmd == "gui1":
-        from .gui import main as gui_main
         return gui_main()
 
     def log(stage, msg):

@@ -1,2 +1,0 @@
-py SUPtoPNG.py
-pause

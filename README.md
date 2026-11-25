@@ -14,7 +14,6 @@ DubSync replaces Hardsub-Extract-OCR. It does two things:
 
 Main purpose: Mandarin subtitles for MPVacious dictionary lookups and subs2srs.
 Archive of finished subtitles: https://github.com/Furretar/Mandarin-Subtitles-Archive.
-The previous VideoSubFinder workflow is kept in [`legacy/`](legacy/).
 
 ## Installation (Windows)
 
@@ -28,18 +27,17 @@ An NVIDIA GPU speeds up the Whisper step of dub syncing; everything also runs on
 
 ## Extracting burned-in subtitles
 
-Put the videos in `PutVideosInHere/` and run `PutVideosInHere/ExtractHardsubs.bat`.
-Each video becomes `PutVideosInHere/output/<video name>.srt`. Videos that already have
-an SRT are skipped, so the batch can be stopped and started again.
-
-From a terminal:
+In the GUI, choose burned-in subtitles as a dub's subtitle source and they are
+extracted while syncing. To extract only, from a terminal:
 
 ```
 python tools/hsocr_batch.py VIDEO_FOLDER OUTPUT_FOLDER --workers 3
 python -m dubsync.hsocr VIDEO_OR_FOLDER OUTPUT_FOLDER
 ```
 
-`--workers` is how many videos are processed at once (each keeps about 4 CPU threads busy).
+Each video becomes `OUTPUT_FOLDER/<video name>.srt`. Videos that already have an SRT are
+skipped, so a batch can be stopped and started again. `--workers` is how many videos are
+processed at once (each keeps about 4 CPU threads busy).
 
 ### How it works
 
@@ -66,7 +64,7 @@ A 480p episode takes about 30-60 seconds.
 
 ## Syncing a dub (GUI)
 
-Run `02 RunDubSync.bat`.
+Run `DubSyncGUI.py` (double-click it, or `python DubSyncGUI.py`).
 
 - **Japanese**: the folder with the release whose video and audio are kept.
 - **Dubs**: one or more dub folders. Episodes are paired by their numbers; any pairing
@@ -118,13 +116,6 @@ Every episode gets a report:
   probably a different episode (a wrong pairing).
 
 The results are shown in the GUI's **Check** tab and saved in each episode's `report.json`.
-
-## SUP to PNG
-- SUP files must not have special/chinese characters in the file name
-- originally from: https://github.com/mjuhasz/BDSup2Sub
-
-## SUB to SUP
-- originally from: https://www.videohelp.com/software/BDSup2Sub
 
 # Links
 <a href="https://nyaa.si/user/Furretar" target="_blank">
