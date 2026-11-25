@@ -7,15 +7,17 @@ import sys
 import time
 import traceback
 
-from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF, QSize
+from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF, QSize, QEvent, QRect, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QPalette, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QCheckBox,
     QTabWidget, QPlainTextEdit, QSplitter, QAbstractItemView, QProgressBar, QMessageBox, QSpinBox,
-    QFrame, QStackedWidget, QSizePolicy, QListWidget, QListWidgetItem)
+    QFrame, QStackedWidget, QSizePolicy, QListWidget, QListWidgetItem, QCompleter, QStyledItemDelegate, QStyle)
 
-from .project import Project, DubSource, LANG_PRESETS, SUB_MODES
+from .project import Project, DubSource, SUB_MODES
+from .languages import (normalize as lang_code, name as lang_name, first_audio_language,
+                        audio_tracks, TABLE_URL)
 from .library import ep_label
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -29,6 +31,7 @@ ACCENT, ON_ACCENT, SELECT = QColor("#ffca28"), QColor("#000000"), QColor("#f4d36
 OK, BAD = QColor("#7fcf8f"), QColor("#ef6f6c")
 SEG = [QColor("#ffca28"), QColor("#b48ead"), QColor("#88c0d0"), QColor("#a3be8c"), QColor("#d08770")]
 
+ICONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons").replace("\\", "/")   # white spinner arrows
 QSS = f"""
 QWidget {{ background: {BG.name()}; color: {TEXT.name()}; font-size: 10pt; }}
 QLabel {{ background: transparent; }}
@@ -37,6 +40,9 @@ QLabel#muted {{ color: {MUTED.name()}; }}
 QLabel#title {{ color: {ACCENT.name()}; font-size: 15pt; font-weight: 600; }}
 QLineEdit, QComboBox, QSpinBox {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()};
     border-radius: 6px; padding: 5px 8px; selection-background-color: {SELECT.name()}; selection-color: black; }}
+QSpinBox::up-button, QSpinBox::down-button {{ background: transparent; border: none; width: 16px; }}
+QSpinBox::up-arrow {{ image: url({ICONS}/arrow-up.svg); width: 10px; height: 6px; }}
+QSpinBox::down-arrow {{ image: url({ICONS}/arrow-down.svg); width: 10px; height: 6px; }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {ACCENT.name()}; }}
 QComboBox QAbstractItemView {{ background: {SURFACE.name()}; selection-background-color: {SURFACE2.name()}; }}
 QPushButton {{ background: transparent; color: {ACCENT.name()}; border: 1px solid {ACCENT.name()};
@@ -170,6 +176,115 @@ class DropList(QListWidget):
             self.changed.emit()
         else:
             super().keyPressEvent(e)
+
+
+class _TrashDelegate(QStyledItemDelegate):
+    """Track list items with a trash icon at the right (only when there are 2+ tracks)."""
+
+    def __init__(self, combo):
+        super().__init__(combo)
+        self.combo = combo
+
+    def paint(self, painter, option, index):
+        super().paint(painter, option, index)
+        if self.combo.has_trash(index.row()):
+            r = self.combo.trash_rect(option.rect)
+            icon = self.combo.style().standardIcon(QStyle.SP_TrashIcon)
+            if icon.isNull():
+                painter.setPen(BAD); painter.drawText(r, Qt.AlignCenter, "✕")
+            else:
+                icon.paint(painter, r)
+
+
+class TrackCombo(QComboBox):
+    """Track 1, Track 2, ... with "+ Add track" as the last item and a trash icon beside each
+    track when there are at least two."""
+    addRequested = Signal()
+    removeRequested = Signal(int)
+    ADD = "+ Add track"
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumWidth(200)
+        self.setItemDelegate(_TrashDelegate(self))
+        self.view().viewport().installEventFilter(self)
+        self.activated.connect(lambda i: self.addRequested.emit() if i == self.n_tracks() else None)
+
+    def n_tracks(self):
+        return max(0, self.count() - 1)
+
+    def set_tracks(self, n, current):
+        self.blockSignals(True)
+        self.clear()
+        self.addItems([f"Track {k + 1}" for k in range(n)] + [self.ADD])
+        self.setCurrentIndex(max(0, min(current, n - 1)))
+        self.blockSignals(False)
+
+    def has_trash(self, row):
+        return self.n_tracks() >= 2 and 0 <= row < self.n_tracks()
+
+    @staticmethod
+    def trash_rect(r):
+        return QRect(r.right() - 24, r.top() + (r.height() - 16) // 2, 16, 16)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            pos = ev.position().toPoint()
+            idx = self.view().indexAt(pos)
+            if idx.isValid() and self.has_trash(idx.row()) and self.trash_rect(self.view().visualRect(idx)).contains(pos):
+                if ev.type() == QEvent.MouseButtonRelease:
+                    self.hidePopup()
+                    self.removeRequested.emit(idx.row())
+                return True
+        return super().eventFilter(obj, ev)
+
+
+TOP_LANGUAGES = ["eng", "jpn", "zho", "kor", "spa", "fra", "deu", "por", "ita", "rus"]
+
+
+class LanguageBox(QComboBox):
+    """The 10 most common dub languages by name. Any other ISO 639-3 language comes from the
+    code box (or the dropped files) and is added to the list while it is selected."""
+    picked = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.setPlaceholderText("Choose a language")
+        for code in TOP_LANGUAGES:
+            self.addItem(lang_name(code), code)
+        self.activated.connect(lambda i: self.picked.emit(self.itemData(i) or ""))
+
+    def set_code(self, code):
+        self.blockSignals(True)
+        code = lang_code(code) if code else ""
+        for i in range(self.count() - 1, len(TOP_LANGUAGES) - 1, -1):   # drop an earlier extra language
+            if self.itemData(i) != code:
+                self.removeItem(i)
+        i = self.findData(code) if code else -1
+        if code and i < 0:
+            self.addItem(lang_name(code) or code, code)
+            i = self.count() - 1
+        self.setCurrentIndex(i)
+        self.blockSignals(False)
+
+
+class DropPage(QWidget):
+    """A tab page that takes files or folders dropped from Explorer."""
+    dropped = Signal(list)
+
+    def __init__(self):
+        super().__init__()
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.toLocalFile()]
+        if paths:
+            self.dropped.emit(paths)
+            e.acceptProposedAction()
 
 
 def card(*widgets, margins=14):
@@ -370,6 +485,19 @@ class Worker(QThread):
             mgr.shutdown()
 
 
+class ProbeWorker(QThread):
+    """Reads the audio tracks of dub files in the background (ffprobe)."""
+    probed = Signal(str, list)
+
+    def __init__(self, paths):
+        super().__init__()
+        self.paths = list(paths)
+
+    def run(self):
+        for p in self.paths:
+            self.probed.emit(p, audio_tracks(p))
+
+
 # ---------------------------------------------------------------- main window
 class Main(QMainWindow):
     def __init__(self):
@@ -380,6 +508,9 @@ class Main(QMainWindow):
         self.rows = []
         self.reports = {}
         self.worker = None
+        self.track_cache, self.probing, self.probe_workers = {}, set(), []
+        self._match_timer = QTimer(self); self._match_timer.setSingleShot(True)
+        self._match_timer.timeout.connect(lambda: self.fill_match())
 
         root = QWidget(); self.setCentralWidget(root)
         v = QVBoxLayout(root); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(12)
@@ -401,7 +532,7 @@ class Main(QMainWindow):
 
     # ---------------- Reference video
     def _tab_reference(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.ref_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         self.ref_bar = FolderBar("Reference video"); self.ref_bar.set(self.p.ref_folder)
         self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), self.refresh_all()))
         hint = QLabel("The release whose video, audio and subtitles are kept; dubs are synced onto its "
@@ -412,37 +543,49 @@ class Main(QMainWindow):
 
     # ---------------- Dubs
     def _tab_dubs(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = DropPage(); w.dropped.connect(self._dub_dropped)
+        v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         top = QHBoxLayout()
-        self.dub_pick = QComboBox(); self.dub_pick.setMinimumWidth(200)
-        self.dub_pick.currentIndexChanged.connect(self._load_dub)
-        add = QPushButton("+ Add dub"); add.clicked.connect(self.add_dub)
-        rem = QPushButton("Remove"); rem.clicked.connect(self.remove_dub)
-        top.addWidget(self.dub_pick); top.addWidget(add); top.addWidget(rem); top.addStretch(1)
+        self.dub_pick = TrackCombo()
+        self.dub_pick.currentIndexChanged.connect(lambda i: self._load_dub(i) if i < self.dub_pick.n_tracks() else None)
+        self.dub_pick.addRequested.connect(self.add_dub)
+        self.dub_pick.removeRequested.connect(self.remove_dub)
+        top.addWidget(self.dub_pick); top.addStretch(1)
         self.dub_bar = FolderBar("Dub audio / video")
         self.dub_bar.changed.connect(lambda t: self._dub_set("folder", t, rescan=True))
-        g = QGridLayout(); g.setHorizontalSpacing(12)
-        self.preset = QComboBox(); self.preset.addItems([x[0] for x in LANG_PRESETS])
-        self.preset.currentTextChanged.connect(self._preset)
-        self.track_name = QLineEdit(); self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
-        self.lang = QLineEdit(); self.lang.setMaximumWidth(90); self.lang.editingFinished.connect(lambda: self._dub_set("lang", self.lang.text()))
-        self.stream = QSpinBox(); self.stream.setRange(0, 9); self.stream.valueChanged.connect(lambda x: self._dub_set("stream", x))
+        self.track_name = QLineEdit()
+        self.track_name.setPlaceholderText("Enter a track name (blank = the name of the dub's audio track)")
+        self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
+        name_row = QHBoxLayout(); nl = QLabel("Track name"); nl.setMinimumWidth(150)
+        name_row.addWidget(nl); name_row.addWidget(self.track_name, 1)
+        code_link = QLabel(f'<a href="{TABLE_URL}" style="color:{ACCENT.name()}">Code</a>')
+        code_link.setOpenExternalLinks(True); code_link.setToolTip("ISO 639-3 language codes (opens the table)")
+        self.lang = QLineEdit(); self.lang.setMaximumWidth(90); self.lang.setPlaceholderText("e.g. cmn")
+        self.lang.editingFinished.connect(self._code_typed)
+        self.lang_box = LanguageBox(); self.lang_box.setMinimumWidth(320)
+        self.lang_box.picked.connect(self._set_language)
+        self.stream = QSpinBox(); self.stream.setRange(1, 32); self.stream.setPrefix("Track ")
+        self.stream.valueChanged.connect(lambda x: (self._dub_set("stream", x - 1), self.fill_match()))
+        self.audio_mode = QComboBox(); self.audio_mode.addItems(["Language Code", "Audio Track"])
+        self.audio_mode.currentIndexChanged.connect(self._audio_mode)
         self.default = QCheckBox("Default track"); self.default.toggled.connect(lambda b: self._dub_set("default", b))
-        for c, (lab, wid) in enumerate((("Language", self.preset), ("Code", self.lang), ("Track name", self.track_name))):
-            g.addWidget(QLabel(lab), 0, 2 * c); g.addWidget(wid, 0, 2 * c + 1)
-        g.addWidget(QLabel("Audio stream"), 1, 0); g.addWidget(self.stream, 1, 1); g.addWidget(self.default, 1, 3)
-        g.setColumnStretch(5, 1)
-        self.match = table(["Episode", "Reference file", "Dub file(s)"], stretch=(1, 2))
-        mrow = QHBoxLayout()
-        for text, fn in (("Assign files…", self.assign_files), ("Clear row", self.clear_row), ("Use automatic", self.reset_row)):
-            b = QPushButton(text); b.clicked.connect(fn); mrow.addWidget(b)
-        mrow.addStretch(1)
-        v.addLayout(top); v.addWidget(card(self.dub_bar, g)); v.addWidget(self.match, 1); v.addLayout(mrow)
+        self.lang_group = QWidget(); lg = QHBoxLayout(self.lang_group); lg.setContentsMargins(0, 0, 0, 0)
+        for wdg in (code_link, self.lang, self.lang_box):
+            lg.addWidget(wdg)
+        lrow = QHBoxLayout(); al = QLabel("Audio"); al.setMinimumWidth(150)
+        for wdg in (al, self.audio_mode, self.lang_group, self.stream):
+            lrow.addWidget(wdg)
+        lrow.addSpacing(18); lrow.addWidget(self.default); lrow.addStretch(1)
+        self.match = table(["Episode", "Reference file", "Dub file(s)", "Audio track used"], stretch=(1, 2, 3))
+        drop_hint = QLabel("Drop the dub's video or audio files here: the folder is set and the language is read from the first "
+                           "file's first audio track. Files without a matching audio track are shown in red.")
+        drop_hint.setObjectName("muted"); drop_hint.setWordWrap(True)
+        v.addLayout(top); v.addWidget(card(self.dub_bar, name_row, lrow, drop_hint)); v.addWidget(self.match, 1)
         return w
 
     # ---------------- Subtitles
     def _tab_subs(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = DropPage(); w.dropped.connect(self._subs_dropped); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         top = QHBoxLayout()
         self.sub_dub = QComboBox(); self.sub_dub.setMinimumWidth(200)
         self.sub_dub.currentIndexChanged.connect(lambda i: self.dub_pick.setCurrentIndex(i) if i >= 0 else None)
@@ -485,7 +628,7 @@ class Main(QMainWindow):
 
     # ---------------- Sync & Mux
     def _tab_run(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.out_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         self.out_bar = FolderBar("Output folder"); self.out_bar.set(self.p.out_folder)
         self.out_bar.changed.connect(lambda t: (setattr(self.p, "out_folder", t), self._save()))
         g = QHBoxLayout()
@@ -525,7 +668,7 @@ class Main(QMainWindow):
 
     # ---------------- Check: every finished item under a work folder
     def _tab_check(self):
-        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.chk_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         self.chk_bar = FolderBar("Work folder")
         self.chk_bar.set(os.environ.get("DUBSYNC_CHECK_DIR") or os.path.join(APP_DIR, "work"))
         hint = QLabel("Each finished episode's subtitles are compared with a Whisper transcript of its dub "
@@ -590,23 +733,23 @@ class Main(QMainWindow):
             pass
 
     def cur_dub(self):
-        i = max(0, self.dub_pick.currentIndex())
+        i = max(0, min(self.dub_pick.currentIndex(), len(self.p.dubs) - 1))
         return self.p.dubs[i] if self.p.dubs else None
 
     def _load_dub(self, i):
         if not self.p.dubs:
             return
-        self.dub_pick.blockSignals(True)
-        self.dub_pick.clear(); self.dub_pick.addItems([f"{k + 1}. {d.name or d.label}" for k, d in enumerate(self.p.dubs)])
-        self.dub_pick.setCurrentIndex(max(0, min(i, len(self.p.dubs) - 1)))
-        self.dub_pick.blockSignals(False)
+        self.dub_pick.set_tracks(len(self.p.dubs), i)
         d = self.cur_dub()
-        self.preset.blockSignals(True); self.preset.setCurrentText(d.preset); self.preset.blockSignals(False)
+        self.lang_box.set_code(d.lang)
+        self.audio_mode.blockSignals(True); self.audio_mode.setCurrentIndex(1 if d.audio_mode == "track" else 0)
+        self.audio_mode.blockSignals(False)
+        self.lang_group.setVisible(d.audio_mode != "track"); self.stream.setVisible(d.audio_mode == "track")
         self.dub_bar.set(d.folder); self.track_name.setText(d.name); self.lang.setText(d.lang)
-        self.stream.blockSignals(True); self.stream.setValue(d.stream); self.stream.blockSignals(False)
+        self.stream.blockSignals(True); self.stream.setValue(d.stream + 1); self.stream.blockSignals(False)
         self.default.blockSignals(True); self.default.setChecked(d.default); self.default.blockSignals(False)
         self.sub_dub.blockSignals(True); self.sub_dub.clear()
-        self.sub_dub.addItems([self.dub_pick.itemText(k) for k in range(self.dub_pick.count())])
+        self.sub_dub.addItems([f"Track {k + 1}" for k in range(len(self.p.dubs))])
         self.sub_dub.setCurrentIndex(self.dub_pick.currentIndex()); self.sub_dub.blockSignals(False)
         self._load_sub(self.sub_dub.currentIndex())
         self.fill_match()
@@ -616,33 +759,128 @@ class Main(QMainWindow):
         if d is None:
             return
         setattr(d, k, v)
+        if k == "folder" and v and not d.lang:
+            self._language_from_files(d.files())
         if k == "name":
             self._load_dub(self.dub_pick.currentIndex())
         self._save()
         if rescan:
             self.refresh_all()
 
-    def _preset(self, label):
+    def _set_language(self, code):
+        """Language picked (dropdown, code box or a dropped file): code, and a track name if empty."""
         d = self.cur_dub()
-        pre = next((x for x in LANG_PRESETS if x[0] == label), None)
-        if not d or not pre:
+        code = lang_code(code)
+        if d is None or not code:
             return
-        d.preset = label
-        if label != "Custom":
-            d.name, d.lang, d.sub_name = pre[1], pre[2], pre[3]
-        self._load_dub(self.dub_pick.currentIndex())
+        d.lang = code
+        if not d.sub_name.strip():
+            d.sub_name = f"{lang_name(code)} (CC)"
         self._save()
+        self._load_dub(self.dub_pick.currentIndex())
+
+    def _audio_mode(self, i):
+        self._dub_set("audio_mode", "track" if i == 1 else "language")
+        self.lang_group.setVisible(i == 0); self.stream.setVisible(i == 1)
+        self.fill_match()
+
+    def _probe(self, paths):
+        todo = [p for p in paths if p not in self.track_cache and p not in self.probing]
+        if not todo:
+            return
+        self.probing.update(todo)
+        wk = ProbeWorker(todo)
+        wk.probed.connect(self._probed)
+        wk.finished.connect(lambda wk=wk: self.probe_workers.remove(wk) if wk in self.probe_workers else None)
+        self.probe_workers.append(wk)
+        wk.start()
+
+    def _probed(self, path, tracks):
+        self.track_cache[path] = tracks
+        self.probing.discard(path)
+        if not self._match_timer.isActive():
+            self._match_timer.start(250)      # redraw once per batch, not per file
+
+    @staticmethod
+    def _track_text(k, t):
+        bits = [f"#{k + 1}", lang_name(t.get("lang")) or t.get("raw") or "no language tag"]
+        if t.get("title"):
+            bits.append(f"“{t['title']}”")
+        return " · ".join(bits)
+
+    def _code_typed(self):
+        t = self.lang.text().strip()
+        if not t:
+            d = self.cur_dub()
+            if d:
+                d.lang = ""; self._save(); self.lang_box.set_code("")
+            return
+        if lang_code(t):
+            self._set_language(t)
+        else:
+            QMessageBox.warning(self, "DubSync", f"\"{t}\" is not an ISO 639 language code.")
+            self.lang.setText(self.cur_dub().lang if self.cur_dub() else "")
+
+    def _language_from_files(self, files):
+        for f in files:
+            if os.path.isfile(f) and f.lower().endswith((".mkv", ".mp4", ".avi", ".m4v", ".ts", ".webm", ".mka",
+                                                          ".m4a", ".aac", ".opus", ".flac", ".wav", ".ac3", ".mp3")):
+                code = first_audio_language(f)
+                if code:
+                    self._set_language(code)
+                return
+
+    def _dub_dropped(self, paths):
+        """Files or a folder dropped on the dub tab: use their folder and the language of the
+        first file's first audio track."""
+        d = self.cur_dub()
+        if d is None:
+            return
+        folder = paths[0] if os.path.isdir(paths[0]) else os.path.dirname(paths[0])
+        d.folder = folder
+        self.dub_bar.set(folder)
+        files = sorted(paths) if not os.path.isdir(paths[0]) else d.files()
+        self._language_from_files(files)
+        self._save(); self.refresh_all()
+
+    @staticmethod
+    def _folder_dropped(paths, bar):
+        """A file or folder dropped on a tab sets that tab's folder (a file's own folder)."""
+        folder = paths[0] if os.path.isdir(paths[0]) else os.path.dirname(paths[0])
+        bar.set(folder); bar.changed.emit(folder)
+
+    def _subs_dropped(self, paths):
+        """Subtitle files or folders dropped on the subtitle tab go into the file list."""
+        files = []
+        for p in paths:
+            if os.path.isdir(p):
+                files += [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().endswith(SUB_EXT)]
+            elif p.lower().endswith(SUB_EXT):
+                files.append(p)
+        if not files:
+            return
+        k = [m[0] for m in SUB_MODES].index("folder")
+        if self.sub_mode.currentIndex() != k:
+            self.sub_mode.setCurrentIndex(k)
+        for f in files:
+            self.sub_right.add_path(f)
+        self._sub_files_changed()
 
     def add_dub(self):
-        n = len(self.p.dubs) + 1
-        self.p.dubs.append(DubSource(label=f"Dub #{n}", preset="Mandarin (Mainland)", name="Mandarin (Mainland)",
-                                     sub_name="CHS (CC)"))
-        self._load_dub(len(self.p.dubs) - 1); self._save()
+        used = {d.label for d in self.p.dubs}
+        k = 1
+        while f"Dub #{k}" in used:
+            k += 1
+        self.p.dubs.append(DubSource(label=f"Dub #{k}", preset="", name="", lang="", sub_name=""))
+        self._load_dub(len(self.p.dubs) - 1); self._save(); self.refresh_all()
 
-    def remove_dub(self):
-        if len(self.p.dubs) > 1:
-            del self.p.dubs[self.dub_pick.currentIndex()]
-            self._load_dub(0); self._save(); self.refresh_all()
+    def remove_dub(self, i):
+        if len(self.p.dubs) < 2 or not (0 <= i < len(self.p.dubs)):
+            return
+        if QMessageBox.question(self, "DubSync", f"Remove Track {i + 1}?") != QMessageBox.Yes:
+            return
+        del self.p.dubs[i]
+        self._load_dub(0); self._save(); self.refresh_all()
 
     def _load_sub(self, i):
         if i < 0 or i >= len(self.p.dubs):
@@ -748,32 +986,34 @@ class Main(QMainWindow):
             self.match.setItem(i, 2, cell(txt, None if files else MUTED, "\n".join(files)))
             if r["ref"] in d.overrides:
                 self.match.item(i, 2).setForeground(ACCENT)
+            if not files:
+                self.match.setItem(i, 3, cell(""))
+                continue
+            self._probe(files)
+            used, missing, pending = [], False, False
+            for f in files:
+                tracks = self.track_cache.get(f)
+                if tracks is None:
+                    pending = True
+                    continue
+                k, t = Project.pick_track(d, tracks)
+                if k is None:
+                    missing = True
+                else:
+                    used.append(self._track_text(k, t))
+            if pending:
+                self.match.setItem(i, 3, cell("checking…", MUTED))
+            elif missing:
+                why = ("choose a language" if d.audio_mode != "track" and not d.lang else
+                       f"no {lang_name(d.lang) or d.lang} audio track" if d.audio_mode != "track" else
+                       f"no audio track {d.stream + 1}")
+                self.match.setItem(i, 3, cell(why, BAD))
+                self.match.item(i, 2).setForeground(BAD)
+            else:
+                self.match.setItem(i, 3, cell(" + ".join(used)))
 
     def _sel_rows(self, t):
         return sorted({i.row() for i in t.selectedItems()})
-
-    def assign_files(self):
-        rows, d = self._sel_rows(self.match), self.cur_dub()
-        if not rows or not d:
-            return
-        fs, _ = QFileDialog.getOpenFileNames(self, "Dub file(s), in playback order", d.folder)
-        if fs:
-            d.overrides[self.rows[rows[0]]["ref"]] = fs
-            self.rows[rows[0]]["dubs"][d.label] = fs
-            self._save(); self.fill_match()
-
-    def clear_row(self):
-        d = self.cur_dub()
-        for i in self._sel_rows(self.match):
-            d.overrides[self.rows[i]["ref"]] = []
-            self.rows[i]["dubs"][d.label] = []
-        self._save(); self.fill_match()
-
-    def reset_row(self):
-        d = self.cur_dub()
-        for i in self._sel_rows(self.match):
-            d.overrides.pop(self.rows[i]["ref"], None)
-        self._save(); self.refresh_all()
 
     def fill_queue(self):
         self.queue.setRowCount(len(self.rows))
@@ -842,7 +1082,12 @@ class Main(QMainWindow):
             return
         work_root = os.path.join(APP_DIR, "work", "projects")
         hardsub_dir = os.path.join(APP_DIR, "work", "hardsub_srt")
-        jobs = self.p.jobs(self.rows, work_root, hardsub_dir)
+        for r in self.rows:                       # tracks of files not probed yet
+            for files in r["dubs"].values():
+                for f in files:
+                    if f not in self.track_cache:
+                        self.track_cache[f] = audio_tracks(f)
+        jobs = self.p.jobs(self.rows, work_root, hardsub_dir, tracks_of=lambda f: self.track_cache.get(f, []))
         by_out = {j.name: j for j in jobs}
         sel = []
         for i, r in enumerate(self.rows):

@@ -28,16 +28,17 @@ SUB_MODES = [("none", "No subtitles"), ("folder", "Subtitle files in a folder"),
 class DubSource:
     label: str = "Dub #1"
     folder: str = ""
-    preset: str = "Mandarin (Taiwan)"
-    name: str = "Mandarin (Taiwan)"
-    lang: str = "cmn"
+    preset: str = ""
+    name: str = ""
+    lang: str = ""                    # ISO 639-3; empty = not chosen yet
     default: bool = False
-    stream: int = 0
+    audio_mode: str = "language"      # "language": first audio track with `lang`; "track": audio track `stream`
+    stream: int = 0                   # audio track index (0 = first) for "track" mode
     pairing: str = "number"          # kept for old project files; pairing is by episode number
     sub_mode: str = "embedded"
     sub_folder: str = ""
     sub_stream: int = 0
-    sub_name: str = "Taiwan CHT (CC)"
+    sub_name: str = ""
     whisper: bool = True
     overrides: dict = field(default_factory=dict)   # ref path -> [dub paths] set by hand
     sub_files: list = field(default_factory=list)   # subtitle files, row by row against dub_order()
@@ -110,6 +111,18 @@ class Project:
 
     # -------- jobs
     @staticmethod
+    def pick_track(dub, tracks):
+        """(index, track) of the audio track this dub uses in a file, or (None, None)."""
+        if dub.audio_mode == "track":
+            return (dub.stream, tracks[dub.stream]) if 0 <= dub.stream < len(tracks) else (None, None)
+        if not dub.lang:
+            return None, None
+        for k, t in enumerate(tracks):
+            if t.get("lang") == dub.lang:
+                return k, t
+        return None, None
+
+    @staticmethod
     def dub_order(dub, rows):
         """The dub's files in reference order: the left list of the subtitle tab."""
         out = []
@@ -135,7 +148,9 @@ class Project:
             return os.path.join(hardsub_dir, os.path.splitext(os.path.basename(path))[0] + ".srt")
         return ""
 
-    def jobs(self, rows, work_root, hardsub_dir):
+    def jobs(self, rows, work_root, hardsub_dir, tracks_of=None):
+        """tracks_of(path) -> the file's audio tracks (languages.audio_tracks): picks each file's
+        track by language or number; a dub with no matching track is left out of that episode."""
         from .multi import MultiJob, Dub
         out = []
         maps = {d.label: dict(zip(self.dub_order(d, rows), d.sub_files)) for d in self.dubs}
@@ -145,8 +160,17 @@ class Project:
                 paths = row["dubs"].get(d.label) or []
                 if not paths:
                     continue
-                dubs.append(Dub(label=re.sub(r"\W+", "", d.label.lower()) or "dub", paths=paths, name=d.name,
-                                lang=d.lang, default=d.default, stream=d.stream,
+                stream, lang, name = d.stream, d.lang or "und", d.name.strip()
+                if tracks_of is not None:
+                    k, t = self.pick_track(d, tracks_of(paths[0]))
+                    if k is None:
+                        continue
+                    stream = k
+                    if d.audio_mode == "track":
+                        lang = t.get("lang") or d.lang or "und"
+                    name = name or t.get("title", "")      # blank: keep the dub track's own name
+                dubs.append(Dub(label=re.sub(r"\W+", "", d.label.lower()) or "dub", paths=paths, name=name,
+                                lang=lang, default=d.default, stream=stream,
                                 sub_paths=[self.sub_spec(d, p, hardsub_dir, maps[d.label]) for p in paths] if d.sub_mode != "none" else [],
                                 sub_name=d.sub_name))
             if dubs:
