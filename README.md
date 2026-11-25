@@ -1,62 +1,123 @@
 **English** | [日本語](README.ja.md)
 
-# Hardsub-Extract-OCR: Extract hardsubs and OCR with 99% accuracy 
-Uses [VideoSubFinder](https://sourceforge.net/projects/videosubfinder/)
-and [Google Cloud Vision](https://cloud.google.com/vision) through [Chrome Lens Py](https://github.com/bropines/chrome-lens-py) to extract hardsubs and OCR them to create an SRT file. Main purpose is for use with MPVacious for quick dictionary lookups and use with subs2srs. All code in the .bat and .py files was written by ChatGPT. Archive of files at https://github.com/Furretar/Mandarin-Subtitles-Archive.
+# DubSync: burned-in subtitle extraction and dub syncing
 
-# Installation (Windows Only)
-1. Download [this repository](https://github.com/Furretar/Hardsub-Extract-OCR/archive/refs/heads/main.zip) and extract anywhere.
-2. Make sure you have [python](https://www.python.org/ftp/python/3.11.0/python-3.11.0-amd64.exe) installed (used version 3.11.0 here)
-3. Install [VideoSubFinder](https://sourceforge.net/projects/videosubfinder/files/latest/download) and extract Release_x64 to the main directory.
-   1. It's important that the folder name matches `Release_x64` exactly.
-```bash
-/Hardsub-Extract-OCR-main/
-└── /BatchProcessor/
-└── /PutVideosInHere/
-└── /Release_x64/ <-- here
+DubSync replaces Hardsub-Extract-OCR. It does two things:
+
+1. **Extracts burned-in (hardcoded) subtitles to SRT** without VideoSubFinder. It finds
+   the subtitle area by itself, so there are no crop values to tune, and reads the text
+   with Google Lens (Google Cloud Vision) through [Chrome Lens Py](https://github.com/bropines/chrome-lens-py).
+2. **Syncs a dub onto another release of the same show**: the dubbed audio track and
+   its subtitles are placed on the timeline of, for example, a Japanese Blu-ray encode,
+   and muxed into one MKV with the original video and audio. Several dubs can go into
+   one file (e.g. Mandarin (Taiwan) and Mandarin (Mainland)).
+
+Main purpose: Mandarin subtitles for MPVacious dictionary lookups and subs2srs.
+Archive of finished subtitles: https://github.com/Furretar/Mandarin-Subtitles-Archive.
+The previous VideoSubFinder workflow is kept in [`legacy/`](legacy/).
+
+## Installation (Windows)
+
+1. Download this repository and extract it anywhere.
+2. Install [Python](https://www.python.org/) 3.11 or newer, [ffmpeg](https://ffmpeg.org/)
+   and [MKVToolNix](https://mkvtoolnix.download/), and make sure `ffmpeg`, `ffprobe` and
+   `mkvmerge` are on PATH.
+3. Run `01 InstallRequirements.bat`.
+
+An NVIDIA GPU speeds up the Whisper step of dub syncing; everything also runs on the CPU.
+
+## Extracting burned-in subtitles
+
+Put the videos in `PutVideosInHere/` and run `PutVideosInHere/ExtractHardsubs.bat`.
+Each video becomes `PutVideosInHere/output/<video name>.srt`. Videos that already have
+an SRT are skipped, so the batch can be stopped and started again.
+
+From a terminal:
+
+```
+python tools/hsocr_batch.py VIDEO_FOLDER OUTPUT_FOLDER --workers 3
+python -m dubsync.hsocr VIDEO_OR_FOLDER OUTPUT_FOLDER
 ```
 
-Then, run `01 InstallRequirements.bat`.
+`--workers` is how many videos are processed at once (each keeps about 4 CPU threads busy).
 
+### How it works
 
-# Usage
-## Extraction
-- Put the videos you want to extract hardsubs from in the /PutVideosInHere/ folder.
-- Run the ExtractHardsubs.bat.
-  - You will need to check the RGBImages folder so you can tweak the crop settings. Having a closer crop will reduce noise in the final result and increase processing speed in the extraction and OCR steps. You also may need to close VideoSubFinder using Task Manager (ctrl+shift+esc) before running the .bat again:
-<img src="https://github.com/user-attachments/assets/bb9097e9-fbe0-4a19-9f84-63fcc53346aa" alt="image" width="400"/> 
+1. **Calibration**: about 100 frames from across the video show where the subtitles
+   are (a band of rows that lights up in many frames) and whether they are light text
+   with a dark border or the reverse.
+2. **Detection**: the subtitle band is decoded with ffmpeg and every second frame gets a
+   text mask (bright strokes next to dark outline). Pixels lit in most of the episode
+   (a channel logo) are ignored. A subtitle starts when the mask appears or changes and
+   ends when it disappears, so timings are accurate to a frame or two. Two mask variants
+   (with and without a stroke-width test) run side by side and their results are merged,
+   because each misses lines the other finds.
+3. **OCR**: each subtitle is cropped from a median of several of its frames, the crops are
+   stitched into large images, and Google Lens reads them in parallel.
+4. **Cleanup**: noise is removed relative to the episode's own script (detected
+   automatically, so any language works), duplicate readings are merged, and captions
+   that stay on screen (scoreboards, name cards) are kept once instead of on every line.
+   Japanese lines such as song lyrics are kept.
 
-This is where the RGBImages folder is:
-```bash
-/Hardsub-Extract-OCR-main/
-└── /BatchProcessor/
-└── /PutVideosInHere/
-   ├── /output/
-       └──/VideoTitle/
-          └──RGBImages
-   └── VideoTitle.mp4
-└── /Release_x64/
-```
-Example of too high `-be` value, crops too much off the bottom
-![0_00_16_099__0_00_20_686_0019205760896008612800720](https://github.com/user-attachments/assets/3bb3b78b-d555-45a4-8a53-04f6a2485efa)
+Measured on 15 dubbed episodes (Chinese), against a Whisper transcript of the audio:
+recall 86.9% / precision 70.6%, against VideoSubFinder + the same OCR at 86.3% / 71.8%.
+Lower precision mostly comes from on-screen text that is not spoken (credits, lyrics).
+A 480p episode takes about 30-60 seconds.
 
-This is how you can tweak the crop values in ExtractHardsubs.bat. You can edit the file by right clicking and selecting edit.
-<img src="https://github.com/user-attachments/assets/7d7e60f3-8c73-405a-8ba2-b1d052cfe5db" alt="image" width="800"/>
-<img src="https://github.com/user-attachments/assets/58e1203e-9f34-4875-a39f-a40d18f73c57" alt="image" width="1000"/>
-<img src="https://github.com/user-attachments/assets/a5ae0f30-82dc-4c2a-8489-4ed346068b8e" alt="image" width="1000"/>
+## Syncing a dub (GUI)
 
-Once your crop values are tweaked, you can let the program run. It will leave you with the final images in TXTImages. They should look like this:
-![0_00_16_099__0_00_20_686_1019205790896007012800720](https://github.com/user-attachments/assets/4fd173ed-2511-45a9-a98b-a96a3da4c99b)
+Run `02 RunDubSync.bat`.
 
+- **Japanese**: the folder with the release whose video and audio are kept.
+- **Dubs**: one or more dub folders. Episodes are paired by their numbers; any pairing
+  can be changed by hand.
+- **Subtitles**: per dub, the dub's subtitles come from SRT files, from a track inside the
+  dub files, or are extracted from the dub's burned-in subtitles.
+- **Sync && Mux**: processes the selected episodes. With **Parallel processing** checked,
+  several episodes run at once (as many as the CPU and free memory allow, about 3.5 GB
+  each). The **Accuracy** tab shows how well each part of the episode lines up.
+- **Check**: lists finished episodes that need a look (see below).
 
-You can then run `BatchProcessor.py` to create a subtitle file from the extracted screenshots. The script will create a subtitle file for every folder inside `output`. If you want to create only 1 file, uncheck `Process Multiple Folders` and set the file path to an `RGBImages` or `TXTImages` folder. If `Process Multiple Folders` is checked, the script will rescan the output folder every time a file finishes and start procesing any newly added folders as well, so you can run both scripts at the same time if the image extraction is faster than the OCR. You can also check `Use RGBImages instead of TXTImages` if the TXTImages generated are difficult to read. 
+From a terminal: `python -m dubsync one --ref JP.mkv --dub DUB.mkv --sub DUB.srt --name "Show - 01"`
+or `python -m dubsync batch --ref JP_FOLDER --dub DUB_FOLDER --sub SUB_FOLDER --out OUTPUT`.
 
-<img width="843" height="545" alt="image" src="https://github.com/user-attachments/assets/1115e4fa-52d8-4f8b-80e9-1c831f886ce8" />
+### How the audio is synced
 
+A dub replaces the voices but keeps the music and sound effects, so those are matched.
 
-## OCR
-The OCR we will be using is called Google Cloud Vision, it's the same one used in Google Lens. In my experience it's the best OCR I've seen and makes very few mistakes. It does pick up some noise though. At the time of writing, it can be accessed for free using [this repository](https://github.com/bropines/chrome-lens-py). It will be automatically installed when you run `01 InstallRequirements.bat`.
+1. **Fingerprints**: pairs of spectral peaks from both tracks (Shazam style).
+2. **Speed**: every common frame-rate ratio (23.976 / 24 / 25 / 29.97, 1000/1001), as a
+   resample (PAL speed-up) or a time stretch, then refined to catch slow drift.
+3. **Segments**: each stretch of the dub gets an offset, or is marked as not in the
+   reference. This handles different starts, commercial breaks, cut or added scenes and
+   different openings.
+4. **Sample-accurate offsets** by cross-correlation (GCC-PHAT), then a correction pass that
+   splits off any stretch measured to be more than 30 ms off.
+5. **Gap repair**: stretches of the episode the first pass could not place are aligned
+   again on their own and filled where the audio confirms it.
+6. Moments with no dub audio are filled with the reference audio, EQ'd and gain-matched to
+   the dub. The dub is normalised to the reference's loudness (ITU-R BS.1770).
 
+### Subtitles
+
+The dub's subtitles are moved through the same mapping (lines from parts of the dub that
+are not in the episode are dropped), then Whisper transcribes the synced dub and the
+subtitle timings are corrected to match the speech.
+
+### Automatic checks
+
+Every episode gets a report:
+
+- **Timing**: the synced dub is cross-correlated with the reference in short windows;
+  an episode passes when no measured window is more than 50 ms off. Cuts between
+  segments are checked again at a finer scale.
+- **Missing dub audio**: stretches longer than 20 seconds with no dub audio.
+- **Subtitles vs. speech**: the share of subtitle lines Whisper heard, the share of speech
+  that has a subtitle, and repeated lines.
+- **Dubs disagree**: when two dubs of one episode share little of their speech, one is
+  probably a different episode (a wrong pairing).
+
+The results are shown in the GUI's **Check** tab and saved in each episode's `report.json`.
 
 ## SUP to PNG
 - SUP files must not have special/chinese characters in the file name
@@ -64,7 +125,7 @@ The OCR we will be using is called Google Cloud Vision, it's the same one used i
 
 ## SUB to SUP
 - originally from: https://www.videohelp.com/software/BDSup2Sub
-  
+
 # Links
 <a href="https://nyaa.si/user/Furretar" target="_blank">
   <img src="https://github.com/user-attachments/assets/bf0a6f97-e1d4-417e-b887-a323cb2f3390" height="50px" title="Nyaa">
@@ -77,6 +138,5 @@ Discord: furretar
 
 # Note
 
-If you'd rather use a locally hosted OCR rather than Google Cloud Vision, you should consider using [RapidVideOCR Desktop](https://github.com/SWHL/RapidVideOCRDesktop). It uses PaddleOCR, which has about 95% accuracy in my experience.
-You can also convert the TXTImages from the first step into a SUP file directly without OCR using [Images to PGS SUP](https://github.com/dam-cav/img-to-pgs-sup)
-
+If you'd rather use a locally hosted OCR than Google Lens, consider
+[RapidVideOCR Desktop](https://github.com/SWHL/RapidVideOCRDesktop) (PaddleOCR).

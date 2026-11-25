@@ -1,0 +1,173 @@
+"""One reference video + several dubs (e.g. Mandarin (Taiwan) and Mandarin (Mainland)),
+each from one or more files, each with its own CC subtitles -> one MKV."""
+import hashlib
+import json
+import os
+import subprocess
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from . import finecheck, refine, render, repair, subqa, subs, verify
+from .align import align, Mapping
+from .audio import decode, pick_stream, probe
+
+PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@dataclass
+class Dub:
+    label: str                       # short id, e.g. "tw"
+    paths: list                      # dub files, played back to back
+    name: str = "Mandarin (Taiwan)"  # track name
+    lang: str = "cmn"
+    default: bool = False
+    stream: int = 0                  # audio stream inside each dub file
+    sub_paths: list = field(default_factory=list)   # per dub file: .srt path, "embedded:N", or ""
+    sub_name: str = "Taiwan CHT (CC)"
+
+
+@dataclass
+class MultiJob:
+    name: str
+    ref: str                         # video with the Japanese audio (also muxed into)
+    dubs: list
+    out_dir: str
+    work_dir: str
+    ref_langs: tuple = ("jpn", "ja", "jap")
+    gap_fill: str = "ref"
+    whisper_model: str = "small"
+    use_whisper: bool = True
+
+
+def _key(*parts):
+    return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:10]
+
+
+def _piece_subs(path, spec, wd, tag):
+    """SRT cues for one dub file (embedded track or sidecar)."""
+    if not spec:
+        return []
+    if spec.startswith("embedded:"):
+        out = os.path.join(wd, f"{tag}.embedded.srt")
+        if not os.path.exists(out):
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-map", f"0:s:{int(spec.split(':')[1])}", out],
+                               capture_output=True)
+            if r.returncode != 0:
+                return []
+        return subs.read_srt(out)
+    return subs.read_srt(spec) if os.path.exists(spec) else []
+
+
+def process(job, progress=None, force=False):
+    log = (lambda s, m: progress(s, m)) if progress else (lambda s, m: None)
+    t0 = time.time()
+    os.makedirs(job.work_dir, exist_ok=True)
+    os.makedirs(job.out_dir, exist_ok=True)
+    cache = os.path.join(os.path.dirname(job.work_dir.rstrip("\\/")), "cache")
+    ref_stream = pick_stream(job.ref, list(job.ref_langs))
+    ref = decode(job.ref, stream=ref_stream, cache_dir=cache)
+    report = {"name": job.name, "ref": job.ref, "dubs": {}}
+    audios, subtracks = [], []
+    heard = {}                       # dub label -> its transcript text (cross-dub check)
+    for d in job.dubs:
+        R = {"paths": d.paths}
+        parts = [decode(p, stream=d.stream, cache_dir=cache) for p in d.paths]
+        starts = np.cumsum([0] + [len(x) / 8000 for x in parts[:-1]])
+        dub = np.concatenate(parts)
+        mp_path = os.path.join(job.work_dir, f"mapping_{d.label}.json")
+        if os.path.exists(mp_path) and not force:
+            mapping = Mapping.from_dict(json.load(open(mp_path, encoding="utf-8")))
+        else:
+            log(d.label, "aligning")
+            mapping = align(ref, dub)
+            mapping = refine.correct(ref, dub, mapping)
+            # stretches the aligner lost although the dub has them
+            mapping = repair.safe_fill(ref, dub, mapping, progress=lambda m: log(d.label, m))
+            json.dump(mapping.to_dict(), open(mp_path, "w", encoding="utf-8"), indent=1)
+        vr = verify.report(ref, dub, mapping)
+        cuts = finecheck.report(ref, dub, mapping)
+        R.update(mapping=mapping.to_dict(), verify={k: v for k, v in vr.items() if k != "curve"}, cuts=cuts,
+                 ok=bool(vr.get("over_50ms", 1) == 0 and not any(c["fail"] for c in cuts)))
+        mkey = _key(json.dumps(mapping.to_dict(), sort_keys=True), job.gap_fill, job.ref, "loud1")
+        track = os.path.join(job.work_dir, f"dub_{d.label}_{mkey}.mka")
+        if force or not os.path.exists(track):
+            log(d.label, "rendering")
+            audio, rinfo = render.build_track(d.paths, mapping, ref_path=job.ref, ref_stream=ref_stream,
+                                              gap_fill=job.gap_fill, loudness_ref=(job.ref, 0), dub_stream=d.stream)
+            render.encode(audio, track)
+            json.dump(rinfo, open(track + ".json", "w", encoding="utf-8"), indent=1)
+            del audio
+        R["render"] = json.load(open(track + ".json", encoding="utf-8"))
+        audios.append((track, d.lang, d.name, d.default))
+        # CC subtitles: pieces shifted onto the joined dub timeline, then mapped and checked
+        cues = []
+        for p, spec, st in zip(d.paths, d.sub_paths or [""] * len(d.paths), starts):
+            for c in _piece_subs(p, spec, job.work_dir, f"{d.label}_{os.path.basename(p)}"):
+                cues.append(subs.Cue(c.start + st, c.end + st, c.text))
+        if cues:
+            mapped = subs.apply_mapping(cues, mapping)
+            final = mapped
+            if job.use_whisper:
+                tr = os.path.join(job.work_dir, f"transcript_{d.label}_{mkey}.json")
+                if os.path.exists(tr):
+                    chars = [tuple(x) for x in json.load(open(tr, encoding="utf-8"))]
+                else:
+                    log(d.label, "whisper")
+                    chars = subs.transcribe(decode(track, sr=16000), job.whisper_model,
+                                            model_dir=os.path.join(PROJECT, "work", "models"))
+                    with open(tr + ".tmp", "w", encoding="utf-8") as fh:
+                        json.dump(chars, fh, ensure_ascii=False)
+                    os.replace(tr + ".tmp", tr)
+                heard[d.label] = "".join(c for c, _ in chars)
+                final, st_ = subs.refine_with_transcript(mapped, chars)
+                R["subs"] = {k: v for k, v in st_.items() if k != "offset_curve"}
+                R["qa"] = subqa.check(final, chars)
+            sp = os.path.join(job.out_dir, f"{job.name}.{d.label}.srt")
+            subs.write_srt(final, sp)
+            subtracks.append((sp, d.lang, d.sub_name, False))
+        # stretches of the episode with no dub audio (Japanese fill instead)
+        q = R.setdefault("qa", {"verdict": "no transcript"})
+        q["holes"] = subqa.holes(mapping)
+        q["hole_s"] = round(sum(b - a for a, b in q["holes"]), 1)
+        if q["hole_s"] >= subqa.HOLE:
+            q["verdict"] = "check"
+            q.setdefault("reasons", []).append(f"{q['hole_s']:.0f} s of the episode has no dub audio")
+        report["dubs"][d.label] = R
+    # two dubs of one episode share names and terms; one that shares little with the
+    # others is probably another episode (a wrong pairing aligns on shared music)
+    if len(heard) >= 2:
+        cross = subqa.cross_dub(heard)
+        report["cross_dub"] = cross
+        for lab, best in subqa.dub_agreement(cross).items():
+            if best < subqa.MIN_CROSS:
+                q = report["dubs"][lab].setdefault("qa", {"verdict": "check"})
+                q["verdict"] = "check"
+                q.setdefault("reasons", []).append(
+                    f"its speech shares only {best:.0%} with the other dub: probably another episode")
+    if audios:
+        log("mux", "writing mkv")
+        out = os.path.join(job.out_dir, job.name + ".mkv")
+        render.mux_multi(job.ref, audios, subtracks, out)
+        report["output"] = out
+    report["ok"] = all(r["ok"] for r in report["dubs"].values()) if report["dubs"] else False
+    report["seconds"] = round(time.time() - t0)
+    json.dump(report, open(os.path.join(job.work_dir, "report.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    return report
+
+
+def summary(r):
+    parts = []
+    for k, d in r.get("dubs", {}).items():
+        v = d.get("verify", {})
+        bad = sum(c["fail"] for c in d.get("cuts", []))
+        s = f"{k}: {len(d['mapping']['segments'])} seg, max {v.get('max_ms', 0):.0f} ms" + (f", {bad} cuts OFF" if bad else "")
+        if d.get("subs", {}).get("lines"):
+            s += f", subs {d['subs']['matched']}/{d['subs']['lines']}"
+        q = d.get("qa") or {}
+        if q.get("verdict") == "check":
+            s += " (" + "; ".join(q.get("reasons", [])) + ")"
+        parts.append(s)
+    bad_qa = any((d.get("qa") or {}).get("verdict") == "check" for d in r.get("dubs", {}).values())
+    return " | ".join(parts) + ("" if r.get("ok") and not bad_qa else "  [CHECK]")

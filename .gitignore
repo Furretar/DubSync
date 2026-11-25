@@ -14,3 +14,9 @@ PutVideosInHere/desktop.ini
 *.xml
 *.log
 *.ini
+# DubSync
+__pycache__/
+*.pyc
+work/
+output/
+project.json

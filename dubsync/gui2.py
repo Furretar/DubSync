@@ -1,0 +1,870 @@
+"""DubSync GUI: Japanese release + several dubs + their CC subtitles -> synced MKVs.
+Tabs: Japanese / Dubs / Subtitles / Sync & Mux. Accent: Yabai Search yellow."""
+import json
+import os
+import subprocess
+import sys
+import time
+import traceback
+
+from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF, QSize
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QPalette, QPolygonF
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
+    QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QCheckBox,
+    QTabWidget, QPlainTextEdit, QSplitter, QAbstractItemView, QProgressBar, QMessageBox, QSpinBox,
+    QFrame, QStackedWidget, QSizePolicy)
+
+from .project import Project, DubSource, LANG_PRESETS, SUB_MODES
+from .library import ep_label
+
+APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATE = os.path.join(os.path.expanduser("~"), ".dubsync_project.json")
+
+# Yabai Search palette
+BG, SURFACE, SURFACE2 = QColor("#201c23"), QColor("#2a2530"), QColor("#342e3b")
+BORDER, TEXT, MUTED = QColor("#433b4b"), QColor("#ece6f0"), QColor("#a49cab")
+ACCENT, ON_ACCENT, SELECT = QColor("#ffca28"), QColor("#000000"), QColor("#f4d369")
+OK, BAD = QColor("#7fcf8f"), QColor("#ef6f6c")
+SEG = [QColor("#ffca28"), QColor("#b48ead"), QColor("#88c0d0"), QColor("#a3be8c"), QColor("#d08770")]
+
+QSS = f"""
+QWidget {{ background: {BG.name()}; color: {TEXT.name()}; font-size: 10pt; }}
+QLabel {{ background: transparent; }}
+QCheckBox {{ background: transparent; }}
+QLabel#muted {{ color: {MUTED.name()}; }}
+QLabel#title {{ color: {ACCENT.name()}; font-size: 15pt; font-weight: 600; }}
+QLineEdit, QComboBox, QSpinBox {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()};
+    border-radius: 6px; padding: 5px 8px; selection-background-color: {SELECT.name()}; selection-color: black; }}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {ACCENT.name()}; }}
+QComboBox QAbstractItemView {{ background: {SURFACE.name()}; selection-background-color: {SURFACE2.name()}; }}
+QPushButton {{ background: transparent; color: {ACCENT.name()}; border: 1px solid {ACCENT.name()};
+    border-radius: 6px; padding: 5px 14px; }}
+QPushButton:hover {{ background: {SURFACE2.name()}; }}
+QPushButton:disabled {{ color: {MUTED.name()}; border-color: {BORDER.name()}; }}
+QPushButton#primary {{ background: {ACCENT.name()}; color: {ON_ACCENT.name()}; font-weight: 600; }}
+QPushButton#primary:hover {{ background: {SELECT.name()}; }}
+QPushButton#icon {{ border: none; color: {MUTED.name()}; padding: 4px 8px; }}
+QPushButton#icon:hover {{ color: {ACCENT.name()}; }}
+QTabWidget::pane {{ border: none; border-top: 1px solid {BORDER.name()}; }}
+QTabBar::tab {{ background: transparent; color: {MUTED.name()}; padding: 9px 18px; border: none;
+    border-bottom: 2px solid transparent; font-size: 10.5pt; }}
+QTabBar::tab:selected {{ color: {TEXT.name()}; border-bottom: 2px solid {ACCENT.name()}; }}
+QTabBar::tab:hover {{ color: {TEXT.name()}; }}
+QTableWidget {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 8px;
+    gridline-color: {SURFACE2.name()}; alternate-background-color: #2f2935; }}
+QTableWidget::item:selected {{ background: {SURFACE2.name()}; color: {TEXT.name()}; }}
+QHeaderView::section {{ background: {SURFACE.name()}; color: {MUTED.name()}; border: none;
+    border-bottom: 1px solid {BORDER.name()}; padding: 6px; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {BORDER.name()}; border-radius: 4px; }}
+QCheckBox::indicator:checked {{ background: {ACCENT.name()}; border-color: {ACCENT.name()}; }}
+QProgressBar {{ background: {SURFACE.name()}; border: none; border-radius: 4px; height: 8px; text-align: center; }}
+QProgressBar::chunk {{ background: {ACCENT.name()}; border-radius: 4px; }}
+QPlainTextEdit {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 8px; }}
+QFrame#card {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 10px; }}
+QSplitter::handle {{ background: {BG.name()}; }}
+"""
+
+
+def mmss(t):
+    t = max(0, t or 0)
+    return f"{int(t // 60)}:{int(t % 60):02d}"
+
+
+# ---------------------------------------------------------------- small widgets
+class FolderBar(QWidget):
+    changed = Signal(str)
+
+    def __init__(self, label, placeholder="Choose a folder…"):
+        super().__init__()
+        h = QHBoxLayout(self); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(6)
+        lab = QLabel(label); lab.setMinimumWidth(150)
+        self.edit = QLineEdit(); self.edit.setPlaceholderText(placeholder)
+        self.edit.editingFinished.connect(lambda: self.changed.emit(self.edit.text().strip()))
+        clear = QPushButton("✕"); clear.setObjectName("icon"); clear.setToolTip("Clear")
+        clear.clicked.connect(lambda: (self.edit.clear(), self.changed.emit("")))
+        refresh = QPushButton("⟳"); refresh.setObjectName("icon"); refresh.setToolTip("Rescan")
+        refresh.clicked.connect(lambda: self.changed.emit(self.edit.text().strip()))
+        browse = QPushButton("Browse…"); browse.clicked.connect(self.browse)
+        for w in (lab, self.edit, clear, refresh, browse):
+            h.addWidget(w)
+        h.setStretch(1, 1)
+
+    def browse(self):
+        d = QFileDialog.getExistingDirectory(self, "Folder", self.edit.text() or os.path.expanduser("~"))
+        if d:
+            self.edit.setText(d)
+            self.changed.emit(d)
+
+    def text(self):
+        return self.edit.text().strip()
+
+    def set(self, v):
+        self.edit.setText(v or "")
+
+
+def card(*widgets, margins=14):
+    f = QFrame(); f.setObjectName("card")
+    v = QVBoxLayout(f); v.setContentsMargins(margins, margins, margins, margins); v.setSpacing(10)
+    for w in widgets:
+        (v.addLayout if hasattr(w, "addWidget") and not isinstance(w, QWidget) else v.addWidget)(w)
+    return f
+
+
+def table(headers, stretch=()):
+    t = QTableWidget(0, len(headers))
+    t.setHorizontalHeaderLabels(headers)
+    t.verticalHeader().setVisible(False)
+    t.setSelectionBehavior(QAbstractItemView.SelectRows)
+    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    t.setAlternatingRowColors(True)
+    t.setShowGrid(False)
+    hh = t.horizontalHeader()
+    for c in range(len(headers)):
+        hh.setSectionResizeMode(c, QHeaderView.Stretch if c in stretch else QHeaderView.ResizeToContents)
+    return t
+
+
+def cell(text, color=None, tip=None):
+    it = QTableWidgetItem(text)
+    if color is not None:
+        it.setForeground(color)
+    if tip:
+        it.setToolTip(tip)
+    return it
+
+
+# ---------------------------------------------------------------- plots
+class DetailView(QWidget):
+    """Timeline of one dub (dub on top, Japanese below) and its residual offsets."""
+
+    def __init__(self):
+        super().__init__()
+        self.r = None
+        self.setMinimumHeight(220)
+
+    def show_report(self, r):
+        self.r = r
+        self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), SURFACE)
+        r = self.r
+        if not r or "mapping" not in r:
+            p.setPen(MUTED)
+            p.drawText(self.rect(), Qt.AlignCenter, "Select a finished episode and dub")
+            return
+        m = r["mapping"]
+        W, H = self.width(), self.height()
+        L, R = 80, 16
+        total = max(m["ref_duration"], m["dub_duration"]) or 1
+        x = lambda t: L + (W - L - R) * t / total
+        f = QFont(); f.setPointSize(9); p.setFont(f)
+        yd, yr, bh = 34, 96, 14
+        p.setPen(MUTED)
+        p.drawText(10, yd + 11, "Dub"); p.drawText(10, yr + 11, "Japanese")
+        p.fillRect(QRectF(x(0), yd, x(m["dub_duration"]) - x(0), bh), SURFACE2)
+        p.fillRect(QRectF(x(0), yr, x(m["ref_duration"]) - x(0), bh), SURFACE2)
+        for i, s in enumerate(m["segments"]):
+            c = SEG[i % len(SEG)]; fill = QColor(c); fill.setAlpha(55)
+            p.setPen(Qt.NoPen); p.setBrush(fill)
+            p.drawPolygon(QPolygonF([QPointF(x(s["dub_start"]), yd + bh), QPointF(x(s["dub_end"]), yd + bh),
+                                     QPointF(x(s["ref_end"]), yr), QPointF(x(s["ref_start"]), yr)]))
+            p.fillRect(QRectF(x(s["dub_start"]), yd, max(1, x(s["dub_end"]) - x(s["dub_start"])), bh), c)
+            p.fillRect(QRectF(x(s["ref_start"]), yr, max(1, x(s["ref_end"]) - x(s["ref_start"])), bh), c)
+        p.setPen(TEXT)
+        v = r.get("verify", {})
+        head = f"{len(m['segments'])} segments · speed ×{m['speed']:.5f}"
+        if "max_ms" in v:
+            head += f" · residual median {v['median_ms']:.0f} ms, max {v['max_ms']:.0f} ms over {v['reliable']} windows"
+        p.drawText(QRectF(L, 8, W - L - R, 18), Qt.AlignLeft, head)
+        # residual strip
+        top, bot = 132, H - 22
+        mid = (top + bot) / 2
+        lim = 100.0
+        yv = lambda ms: mid - (bot - top) / 2 * max(-lim, min(lim, ms)) / lim
+        band = QColor(OK); band.setAlpha(30)
+        p.fillRect(QRectF(L, yv(50), W - L - R, yv(-50) - yv(50)), band)
+        p.setPen(QPen(BORDER, 1)); p.drawLine(QPointF(L, mid), QPointF(W - R, mid))
+        p.setPen(MUTED); p.drawText(QRectF(0, mid - 8, L - 8, 16), Qt.AlignRight, "±50 ms")
+        for c in r.get("curve", []):
+            t, lag, _, ok = c
+            col = (OK if abs(lag) * 1000 <= 50 else BAD) if ok else BORDER
+            p.setPen(Qt.NoPen); p.setBrush(col)
+            p.drawEllipse(QPointF(x(t), yv(lag * 1000)), 2.4 if ok else 1.5, 2.4 if ok else 1.5)
+        for cut in r.get("cuts", []):
+            p.setPen(QPen(BAD if cut.get("fail") else MUTED, 1, Qt.DashLine))
+            p.drawLine(QPointF(x(cut["t"]), top), QPointF(x(cut["t"]), bot))
+        p.setPen(MUTED)
+        step = 300 if total > 1800 else 120
+        t = 0
+        while t <= total:
+            p.drawText(QRectF(x(t) - 25, H - 18, 50, 14), Qt.AlignCenter, mmss(t)); t += step
+
+
+def check_text(rep):
+    """Readable subtitle/audio check of one finished item (its report.json)."""
+    from .subqa import short
+    out = []
+    if rep.get("dropped"):
+        out += [f"[{rep['dropped']['dub']}] removed: {rep['dropped']['reason']}", ""]
+    if rep.get("cross_dub"):
+        out += ["dub agreement: " + ", ".join(f"{k} {v:.0%}" for k, v in rep["cross_dub"].items()), ""]
+    for k, d in rep.get("dubs", {}).items():
+        q = d.get("qa") or {}
+        out.append(f"[{k}] {short(q)}")
+        for a, b in q.get("holes", []):
+            out.append(f"    no dub audio {mmss(a)}–{mmss(b)} ({b - a:.0f} s)")
+        if q.get("bad_lines"):
+            out.append(f"    {q.get('bad_count', len(q['bad_lines']))} lines not heard in the audio, e.g.:")
+            for x in q["bad_lines"][:25]:
+                out.append(f"    {mmss(x['t'])}  {x['text']}    (heard: {x['heard'] or '—'})")
+        out.append("")
+    return "\n".join(out) or "No check data (synced before checks existed: sync again)."
+
+
+# ---------------------------------------------------------------- worker
+class Worker(QThread):
+    """Runs the selected jobs in several processes at once (dubsync.parallel): burned-in
+    subtitle extractions first, and each episode's sync as soon as its subtitles exist.
+    workers 0 = as many as CPU and memory allow."""
+    progress = Signal(int, str)
+    done = Signal(int, dict)
+    failed = Signal(int, str)
+
+    def __init__(self, jobs, hardsub_dir, hardsub_engine, workers=0):
+        super().__init__()
+        self.jobs, self.hardsub_dir, self.engine = jobs, hardsub_dir, hardsub_engine
+        self.workers = workers
+        self.stop = False
+
+    def run(self):
+        import concurrent.futures as cf
+        import multiprocessing as mp
+        import queue as _queue
+        from . import parallel
+        n = self.workers or parallel.auto_workers()
+        self.progress.emit(-1, f"{n} episodes at once")
+        mgr = mp.Manager()
+        q = mgr.Queue()
+        pool = cf.ProcessPoolExecutor(n)
+        futs, waiting = {}, {}
+        try:
+            for row, job in self.jobs:
+                deps = set()
+                for d in job.dubs:
+                    for path, sp in zip(d.paths, d.sub_paths):
+                        if sp and sp.lower().endswith(".srt") and sp.startswith(self.hardsub_dir) and not os.path.exists(sp):
+                            f = pool.submit(parallel.extract_job, row, path, sp, self.engine, APP_DIR, q)
+                            futs[f] = ("extract", row)
+                            deps.add(f)
+                waiting[row] = (job, deps)
+
+            def submit_ready():
+                for row, (job, deps) in list(waiting.items()):
+                    if self.stop:
+                        return
+                    if all(f.done() for f in deps):
+                        del waiting[row]
+                        bad = [f.exception() for f in deps if f.exception()]
+                        if bad:
+                            self.failed.emit(row, f"subtitle extraction failed: {bad[0]!r}")
+                            continue
+                        futs[pool.submit(parallel.sync_job, row, job, q)] = ("sync", row)
+
+            submit_ready()
+            while futs or (waiting and not self.stop):
+                try:
+                    while True:
+                        _, row, msg = q.get_nowait()
+                        self.progress.emit(row, msg)
+                except _queue.Empty:
+                    pass
+                for f in [f for f in futs if f.done()]:
+                    kind, row = futs.pop(f)
+                    if f.cancelled():
+                        continue
+                    if f.exception():
+                        ex = f.exception()
+                        self.failed.emit(row, f"{ex!r}")
+                    elif kind == "sync":
+                        self.done.emit(row, f.result()[1])
+                if self.stop:
+                    waiting.clear()
+                    for f in futs:
+                        f.cancel()               # not started yet; running ones finish
+                submit_ready()
+                self.msleep(200)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+            mgr.shutdown()
+
+
+class PairWorker(QThread):
+    done = Signal(list)
+    progress = Signal(str)
+
+    def __init__(self, project, cache):
+        super().__init__()
+        self.project, self.cache = project, cache
+
+    def run(self):
+        self.done.emit(self.project.rows(self.cache, progress=self.progress.emit))
+
+
+# ---------------------------------------------------------------- main window
+class Main(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("DubSync")
+        self.resize(1320, 880)
+        self.p = Project.load(STATE) if os.path.exists(STATE) else Project()
+        self.rows = []
+        self.reports = {}
+        self.worker = None
+
+        root = QWidget(); self.setCentralWidget(root)
+        v = QVBoxLayout(root); v.setContentsMargins(18, 14, 18, 14); v.setSpacing(12)
+        # header
+        head = QHBoxLayout()
+        title = QLabel("DubSync"); title.setObjectName("title")
+        self.series = QLineEdit(self.p.series); self.series.setPlaceholderText("Series name (used in file names)")
+        self.series.setMaximumWidth(320)
+        self.series.editingFinished.connect(self._save)
+        openb = QPushButton("Open project…"); openb.clicked.connect(self.open_project)
+        saveb = QPushButton("Save project…"); saveb.clicked.connect(self.save_project)
+        head.addWidget(title); head.addSpacing(18); head.addWidget(self.series); head.addStretch(1)
+        head.addWidget(openb); head.addWidget(saveb)
+        v.addLayout(head)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._tab_japanese(), "Japanese")
+        self.tabs.addTab(self._tab_dubs(), "Dubs")
+        self.tabs.addTab(self._tab_subs(), "Subtitles")
+        self.tabs.addTab(self._tab_run(), "Sync && Mux")
+        self.tabs.addTab(self._tab_check(), "Check")
+        v.addWidget(self.tabs, 1)
+        self._load_dub(0)
+        self.refresh_all()
+
+    # ---------------- Japanese
+    def _tab_japanese(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        self.ref_bar = FolderBar("Japanese release"); self.ref_bar.set(self.p.ref_folder)
+        self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), self.refresh_all()))
+        hint = QLabel("Video with the original Japanese audio. Its video, audio and subtitles are kept; "
+                      "dubs are synced onto its timeline."); hint.setObjectName("muted"); hint.setWordWrap(True)
+        self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
+        v.addWidget(card(self.ref_bar, hint)); v.addWidget(self.ref_table, 1)
+        return w
+
+    # ---------------- Dubs
+    def _tab_dubs(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        top = QHBoxLayout()
+        self.dub_pick = QComboBox(); self.dub_pick.setMinimumWidth(200)
+        self.dub_pick.currentIndexChanged.connect(self._load_dub)
+        add = QPushButton("+ Add dub"); add.clicked.connect(self.add_dub)
+        rem = QPushButton("Remove"); rem.clicked.connect(self.remove_dub)
+        top.addWidget(self.dub_pick); top.addWidget(add); top.addWidget(rem); top.addStretch(1)
+        self.dub_bar = FolderBar("Dub audio / video")
+        self.dub_bar.changed.connect(lambda t: self._dub_set("folder", t, rescan=True))
+        g = QGridLayout(); g.setHorizontalSpacing(12)
+        self.preset = QComboBox(); self.preset.addItems([x[0] for x in LANG_PRESETS])
+        self.preset.currentTextChanged.connect(self._preset)
+        self.track_name = QLineEdit(); self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
+        self.lang = QLineEdit(); self.lang.setMaximumWidth(90); self.lang.editingFinished.connect(lambda: self._dub_set("lang", self.lang.text()))
+        self.stream = QSpinBox(); self.stream.setRange(0, 9); self.stream.valueChanged.connect(lambda x: self._dub_set("stream", x))
+        self.default = QCheckBox("Default track"); self.default.toggled.connect(lambda b: self._dub_set("default", b))
+        self.pairing = QComboBox(); self.pairing.addItems(["By episode number", "By audio (numbering differs)"])
+        self.pairing.currentIndexChanged.connect(lambda i: self._dub_set("pairing", "audio" if i else "number", rescan=True))
+        for c, (lab, wid) in enumerate((("Language", self.preset), ("Track name", self.track_name), ("Code", self.lang))):
+            g.addWidget(QLabel(lab), 0, 2 * c); g.addWidget(wid, 0, 2 * c + 1)
+        for c, (lab, wid) in enumerate((("Audio stream", self.stream), ("Pairing", self.pairing))):
+            g.addWidget(QLabel(lab), 1, 2 * c); g.addWidget(wid, 1, 2 * c + 1)
+        g.addWidget(self.default, 1, 5)
+        g.setColumnStretch(3, 1)
+        self.pair_status = QLabel(""); self.pair_status.setObjectName("muted")
+        pairb = QPushButton("Pair now"); pairb.clicked.connect(self.pair_now)
+        prow = QHBoxLayout(); prow.addWidget(self.pair_status, 1); prow.addWidget(pairb)
+        self.match = table(["Episode", "Japanese file", "Dub file(s)"], stretch=(1, 2))
+        mrow = QHBoxLayout()
+        for text, fn in (("Assign files…", self.assign_files), ("Clear row", self.clear_row), ("Use automatic", self.reset_row)):
+            b = QPushButton(text); b.clicked.connect(fn); mrow.addWidget(b)
+        mrow.addStretch(1)
+        v.addLayout(top); v.addWidget(card(self.dub_bar, g, prow)); v.addWidget(self.match, 1); v.addLayout(mrow)
+        return w
+
+    # ---------------- Subtitles
+    def _tab_subs(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        hint = QLabel("Each dub can carry its own CC subtitles. They follow that dub's sync and are "
+                      "then checked against a Whisper transcript of the synced dub audio.")
+        hint.setObjectName("muted"); hint.setWordWrap(True)
+        g = QGridLayout(); g.setHorizontalSpacing(12)
+        self.sub_dub = QComboBox(); self.sub_dub.currentIndexChanged.connect(self._load_sub)
+        self.sub_mode = QComboBox(); self.sub_mode.addItems([x[1] for x in SUB_MODES])
+        self.sub_mode.currentIndexChanged.connect(self._sub_mode)
+        self.sub_name = QLineEdit(); self.sub_name.editingFinished.connect(lambda: self._sub_set("sub_name", self.sub_name.text()))
+        self.sub_stream = QSpinBox(); self.sub_stream.setRange(0, 9)
+        self.sub_stream.valueChanged.connect(lambda x: self._sub_set("sub_stream", x))
+        self.whisper = QCheckBox("Check timing with Whisper"); self.whisper.toggled.connect(lambda b: self._sub_set("whisper", b))
+        for r_, (lab, wid) in enumerate((("For dub", self.sub_dub), ("Source", self.sub_mode), ("Track name", self.sub_name),
+                                         ("Embedded track #", self.sub_stream))):
+            g.addWidget(QLabel(lab), r_, 0); g.addWidget(wid, r_, 1)
+        g.addWidget(self.whisper, 4, 1)
+        g.setColumnStretch(1, 1)
+        self.sub_bar = FolderBar("Subtitle folder")
+        self.sub_bar.changed.connect(lambda t: self._sub_set("sub_folder", t))
+        self.engine = QComboBox(); self.engine.addItem("DubSync extractor")
+        if os.path.exists(os.path.join(APP_DIR, "tools", "vsf_baseline.py")):
+            self.engine.addItem("VideoSubFinder")    # only where the VideoSubFinder setup is installed
+        eng = QHBoxLayout(); eng.addWidget(QLabel("Burned-in extraction")); eng.addWidget(self.engine); eng.addStretch(1)
+        v.addWidget(card(hint, g, self.sub_bar, eng)); v.addStretch(1)
+        return w
+
+    # ---------------- Sync & Mux
+    def _tab_run(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        self.out_bar = FolderBar("Output folder"); self.out_bar.set(self.p.out_folder)
+        self.out_bar.changed.connect(lambda t: (setattr(self.p, "out_folder", t), self._save()))
+        g = QHBoxLayout()
+        self.template = QLineEdit(self.p.name_template); self.template.editingFinished.connect(self._opts)
+        self.gap = QComboBox(); self.gap.addItems(["Fill gaps with Japanese audio", "Leave gaps silent"])
+        self.gap.setCurrentIndex(0 if self.p.gap_fill == "ref" else 1); self.gap.currentIndexChanged.connect(self._opts)
+        self.wmodel = QComboBox(); self.wmodel.addItems(["small", "medium", "base"]); self.wmodel.setCurrentText(self.p.whisper_model)
+        self.wmodel.currentTextChanged.connect(self._opts)
+        self.par = QCheckBox("Parallel processing"); self.par.setChecked(True)
+        self.par.setToolTip("Process several episodes at once: as many as the CPU and free memory allow "
+                            "(about 3.5 GB per episode). Off = one episode at a time.")
+        for lab, wid in (("File name", self.template), ("Gaps", self.gap), ("Whisper", self.wmodel)):
+            g.addWidget(QLabel(lab)); g.addWidget(wid)
+        g.addWidget(self.par)
+        g.setStretch(1, 1)
+        self.queue = table(["", "Episode", "Status", "Result", "Time"], stretch=(3,))
+        self.queue.itemSelectionChanged.connect(self.show_detail)
+        act = QHBoxLayout()
+        self.start_b = QPushButton("Sync selected"); self.start_b.clicked.connect(lambda: self.start(False))
+        self.all_b = QPushButton("Sync all"); self.all_b.setObjectName("primary"); self.all_b.clicked.connect(lambda: self.start(True))
+        self.redo = QCheckBox("Redo finished")
+        self.stop_b = QPushButton("Stop after current"); self.stop_b.setEnabled(False); self.stop_b.clicked.connect(self.stop)
+        self.bar = QProgressBar(); self.bar.setTextVisible(False); self.bar.setMaximumWidth(260)
+        self.status = QLabel(""); self.status.setObjectName("muted")
+        openb = QPushButton("Open folder"); openb.clicked.connect(self.open_out)
+        for x in (self.all_b, self.start_b, self.redo, self.stop_b):
+            act.addWidget(x)
+        act.addSpacing(12); act.addWidget(self.status, 1); act.addWidget(self.bar); act.addWidget(openb)
+        self.detail_pick = QComboBox(); self.detail_pick.currentIndexChanged.connect(self.show_detail)
+        self.detail = DetailView()
+        self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(5000)
+        dt = QTabWidget(); dtw = QWidget(); dv = QVBoxLayout(dtw); dv.setContentsMargins(0, 8, 0, 0)
+        dh = QHBoxLayout(); dh.addWidget(QLabel("Dub")); dh.addWidget(self.detail_pick); dh.addStretch(1)
+        dv.addLayout(dh); dv.addWidget(self.detail, 1)
+        self.check_text = QPlainTextEdit(); self.check_text.setReadOnly(True)
+        dt.addTab(dtw, "Accuracy"); dt.addTab(self.check_text, "Check"); dt.addTab(self.log, "Log")
+        split = QSplitter(Qt.Vertical)
+        top = QWidget(); tv = QVBoxLayout(top); tv.setContentsMargins(0, 0, 0, 0)
+        tv.addWidget(card(self.out_bar, g)); tv.addWidget(self.queue, 1); tv.addLayout(act)
+        split.addWidget(top); split.addWidget(dt); split.setSizes([520, 300])
+        v.addWidget(split, 1)
+        return w
+
+    # ---------------- Check: every finished item under a work folder
+    def _tab_check(self):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        self.chk_bar = FolderBar("Work folder")
+        self.chk_bar.set(os.environ.get("DUBSYNC_CHECK_DIR") or os.path.join(APP_DIR, "work"))
+        hint = QLabel("Each finished episode's subtitles are compared with a Whisper transcript of its dub "
+                      "audio. Listed: lines the audio does not contain, speech without subtitles, "
+                      "repeated lines, and stretches with no dub audio."); hint.setObjectName("muted"); hint.setWordWrap(True)
+        row = QHBoxLayout()
+        scan = QPushButton("Scan"); scan.setObjectName("primary"); scan.clicked.connect(self.scan_checks)
+        self.chk_all = QCheckBox("Show all (not only problems)"); self.chk_all.toggled.connect(self.scan_checks)
+        self.chk_status = QLabel(""); self.chk_status.setObjectName("muted")
+        row.addWidget(scan); row.addWidget(self.chk_all); row.addSpacing(12); row.addWidget(self.chk_status, 1)
+        self.chk_table = table(["Item", "Dub", "Verdict", "Heard", "Covered", "No dub", "Why"], stretch=(6,))
+        self.chk_table.itemSelectionChanged.connect(self._chk_detail)
+        self.chk_detail = QPlainTextEdit(); self.chk_detail.setReadOnly(True)
+        split = QSplitter(Qt.Vertical); split.addWidget(self.chk_table); split.addWidget(self.chk_detail)
+        split.setSizes([520, 260])
+        v.addWidget(card(self.chk_bar, hint, row)); v.addWidget(split, 1)
+        self.chk_reports = []
+        return w
+
+    def scan_checks(self):
+        import glob as _glob
+        root = self.chk_bar.text()
+        items = []
+        for rp in sorted(_glob.glob(os.path.join(root, "**", "report.json"), recursive=True)):
+            try:
+                rep = json.load(open(rp, encoding="utf-8"))
+            except (ValueError, OSError):
+                continue
+            for k, d in rep.get("dubs", {}).items():
+                q = d.get("qa")
+                if q is None or (q.get("verdict") != "check" and not self.chk_all.isChecked()):
+                    continue
+                items.append((rep, k, q))
+        self.chk_reports = items
+        t = self.chk_table
+        t.setRowCount(len(items))
+        for i, (rep, k, q) in enumerate(items):
+            bad = q.get("verdict") == "check"
+            pct = lambda x: f"{x:.0%}" if isinstance(x, (int, float)) else "—"
+            for c, (txt, col) in enumerate(((rep.get("name", ""), None), (k, None),
+                                            (q.get("verdict", ""), BAD if bad else OK),
+                                            (pct(q.get("line_match")), None), (pct(q.get("coverage")), None),
+                                            (f"{q.get('hole_s', 0):.0f} s" if q.get("hole_s") else "", None),
+                                            ("; ".join(q.get("reasons", [])), None))):
+                t.setItem(i, c, cell(txt, col))
+        n_bad = sum(1 for _, _, q in items if q.get("verdict") == "check")
+        self.chk_status.setText(f"{n_bad} tracks need a look" + (f" of {len(items)}" if self.chk_all.isChecked() else ""))
+
+    def _chk_detail(self):
+        rows = self._sel_rows(self.chk_table)
+        if not rows:
+            return
+        rep, k, _ = self.chk_reports[rows[0]]
+        self.chk_detail.setPlainText(check_text({"dubs": {k: rep["dubs"][k]}, "cross_dub": rep.get("cross_dub"),
+                                                 "dropped": rep.get("dropped")}))
+
+    # ---------------- state helpers
+    def _save(self):
+        self.p.series = self.series.text().strip()
+        try:
+            self.p.save(STATE)
+        except OSError:
+            pass
+
+    def cur_dub(self):
+        i = max(0, self.dub_pick.currentIndex())
+        return self.p.dubs[i] if self.p.dubs else None
+
+    def _load_dub(self, i):
+        if not self.p.dubs:
+            return
+        self.dub_pick.blockSignals(True)
+        self.dub_pick.clear(); self.dub_pick.addItems([f"{k + 1}. {d.name or d.label}" for k, d in enumerate(self.p.dubs)])
+        self.dub_pick.setCurrentIndex(max(0, min(i, len(self.p.dubs) - 1)))
+        self.dub_pick.blockSignals(False)
+        d = self.cur_dub()
+        for wdg, val in ((self.preset, d.preset), (self.pairing, None)):
+            wdg.blockSignals(True)
+        self.preset.setCurrentText(d.preset); self.pairing.setCurrentIndex(1 if d.pairing == "audio" else 0)
+        self.preset.blockSignals(False); self.pairing.blockSignals(False)
+        self.dub_bar.set(d.folder); self.track_name.setText(d.name); self.lang.setText(d.lang)
+        self.stream.blockSignals(True); self.stream.setValue(d.stream); self.stream.blockSignals(False)
+        self.default.blockSignals(True); self.default.setChecked(d.default); self.default.blockSignals(False)
+        self.sub_dub.blockSignals(True); self.sub_dub.clear()
+        self.sub_dub.addItems([d_.name or d_.label for d_ in self.p.dubs]); self.sub_dub.blockSignals(False)
+        self._load_sub(self.sub_dub.currentIndex())
+        self.fill_match()
+
+    def _dub_set(self, k, v, rescan=False):
+        d = self.cur_dub()
+        if d is None:
+            return
+        setattr(d, k, v)
+        if k == "name":
+            self._load_dub(self.dub_pick.currentIndex())
+        self._save()
+        if rescan:
+            self.refresh_all()
+
+    def _preset(self, label):
+        d = self.cur_dub()
+        pre = next((x for x in LANG_PRESETS if x[0] == label), None)
+        if not d or not pre:
+            return
+        d.preset = label
+        if label != "Custom":
+            d.name, d.lang, d.sub_name = pre[1], pre[2], pre[3]
+        self._load_dub(self.dub_pick.currentIndex())
+        self._save()
+
+    def add_dub(self):
+        n = len(self.p.dubs) + 1
+        self.p.dubs.append(DubSource(label=f"Dub #{n}", preset="Mandarin (Mainland)", name="Mandarin (Mainland)",
+                                     sub_name="CHS (CC)"))
+        self._load_dub(len(self.p.dubs) - 1); self._save()
+
+    def remove_dub(self):
+        if len(self.p.dubs) > 1:
+            del self.p.dubs[self.dub_pick.currentIndex()]
+            self._load_dub(0); self._save(); self.refresh_all()
+
+    def _load_sub(self, i):
+        if i < 0 or i >= len(self.p.dubs):
+            return
+        d = self.p.dubs[i]
+        self.sub_mode.blockSignals(True)
+        self.sub_mode.setCurrentIndex([m for m, _ in SUB_MODES].index(d.sub_mode))
+        self.sub_mode.blockSignals(False)
+        self.sub_name.setText(d.sub_name); self.sub_bar.set(d.sub_folder)
+        self.sub_stream.blockSignals(True); self.sub_stream.setValue(d.sub_stream); self.sub_stream.blockSignals(False)
+        self.whisper.blockSignals(True); self.whisper.setChecked(d.whisper); self.whisper.blockSignals(False)
+        self._sub_vis()
+
+    def _sub_set(self, k, v):
+        i = self.sub_dub.currentIndex()
+        if 0 <= i < len(self.p.dubs):
+            setattr(self.p.dubs[i], k, v); self._save()
+
+    def _sub_mode(self, i):
+        self._sub_set("sub_mode", SUB_MODES[i][0]); self._sub_vis()
+
+    def _sub_vis(self):
+        mode = SUB_MODES[self.sub_mode.currentIndex()][0]
+        self.sub_bar.setVisible(mode == "folder")
+        self.sub_stream.setEnabled(mode == "embedded")
+        self.engine.setEnabled(mode == "hardsub")
+
+    def _opts(self):
+        self.p.name_template = self.template.text().strip() or "{series} - {ep}"
+        self.p.gap_fill = "ref" if self.gap.currentIndex() == 0 else "silence"
+        self.p.whisper_model = self.wmodel.currentText()
+        self._save(); self.fill_queue()
+
+    # ---------------- pairing / tables
+    def refresh_all(self):
+        self._save()
+        refs = self.p.ref_files()
+        self.ref_table.setRowCount(len(refs))
+        for i, r in enumerate(refs):
+            self.ref_table.setItem(i, 0, cell(self.p.out_name(r).split(" - ")[-1]))
+            self.ref_table.setItem(i, 1, cell(os.path.basename(r), tip=r))
+            self.ref_table.setItem(i, 2, cell(f"{os.path.getsize(r) / 2 ** 20:,.0f} MB"))
+        # number pairing is instant; audio pairing waits for "Pair now"
+        self.rows = self.p.rows()
+        self.fill_match(); self.fill_queue()
+
+    def pair_now(self):
+        cache = os.path.join(os.path.dirname(STATE), ".dubsync_sig")
+        self.pair_status.setText("Fingerprinting and pairing… (first time can take a while)")
+        self.pw = PairWorker(self.p, cache)
+        self.pw.progress.connect(self.pair_status.setText)
+        self.pw.done.connect(self._paired)
+        self.pw.start()
+
+    def _paired(self, rows):
+        self.rows = rows
+        n = sum(1 for r in rows if all(r["dubs"].values()))
+        self.pair_status.setText(f"Paired: {n} of {len(rows)} episodes have every dub")
+        self.fill_match(); self.fill_queue()
+
+    def fill_match(self):
+        d = self.cur_dub()
+        if d is None:
+            return
+        self.match.setRowCount(len(self.rows))
+        for i, r in enumerate(self.rows):
+            files = r["dubs"].get(d.label, [])
+            self.match.setItem(i, 0, cell(r["out"].split(" - ")[-1]))
+            self.match.setItem(i, 1, cell(os.path.basename(r["ref"]), tip=r["ref"]))
+            txt = " + ".join(os.path.basename(f) for f in files) if files else "— no dub —"
+            self.match.setItem(i, 2, cell(txt, None if files else MUTED, "\n".join(files)))
+            if r["ref"] in d.overrides:
+                self.match.item(i, 2).setForeground(ACCENT)
+
+    def _sel_rows(self, t):
+        return sorted({i.row() for i in t.selectedItems()})
+
+    def assign_files(self):
+        rows, d = self._sel_rows(self.match), self.cur_dub()
+        if not rows or not d:
+            return
+        fs, _ = QFileDialog.getOpenFileNames(self, "Dub file(s), in playback order", d.folder)
+        if fs:
+            d.overrides[self.rows[rows[0]]["ref"]] = fs
+            self.rows[rows[0]]["dubs"][d.label] = fs
+            self._save(); self.fill_match()
+
+    def clear_row(self):
+        d = self.cur_dub()
+        for i in self._sel_rows(self.match):
+            d.overrides[self.rows[i]["ref"]] = []
+            self.rows[i]["dubs"][d.label] = []
+        self._save(); self.fill_match()
+
+    def reset_row(self):
+        d = self.cur_dub()
+        for i in self._sel_rows(self.match):
+            d.overrides.pop(self.rows[i]["ref"], None)
+        self._save(); self.refresh_all()
+
+    def fill_queue(self):
+        self.queue.setRowCount(len(self.rows))
+        for i, r in enumerate(self.rows):
+            chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled); chk.setCheckState(Qt.Unchecked)
+            self.queue.setItem(i, 0, chk)
+            self.queue.setItem(i, 1, cell(r["out"]))
+            have = sum(1 for v in r["dubs"].values() if v)
+            rep = self._report_for(r)
+            if rep:
+                self.reports[i] = rep
+                self._show_status(i, rep)
+            else:
+                self.queue.setItem(i, 2, cell("ready" if have else "no dub", MUTED))
+                self.queue.setItem(i, 3, cell(f"{have} of {len(r['dubs'])} dubs paired", MUTED))
+
+    def _report_for(self, r):
+        import re as _re
+        wd = os.path.join(APP_DIR, "work", "projects", _re.sub(r'[\\/:*?"<>|]', "_", r["out"]))
+        rp = os.path.join(wd, "report.json")
+        if os.path.exists(rp):
+            try:
+                return json.load(open(rp, encoding="utf-8"))
+            except ValueError:
+                return None
+        return None
+
+    def _show_status(self, i, rep):
+        from .subqa import short
+        qa_bad = [k for k, d in rep.get("dubs", {}).items() if (d.get("qa") or {}).get("verdict") == "check"]
+        ok = rep.get("ok") and not qa_bad
+        self.queue.setItem(i, 2, cell("synced ✓" if ok else "check", OK if ok else BAD))
+        parts, tips = [], []
+        for k, d in rep.get("dubs", {}).items():
+            v = d.get("verify", {})
+            q = d.get("qa") or {}
+            s = f"{k} max {v.get('max_ms', 0):.0f} ms"
+            if q.get("line_match") is not None:
+                s += f", subs {q['line_match']:.0%} heard"
+            if q.get("hole_s"):
+                s += f", {q['hole_s']:.0f} s no dub"
+            parts.append(s)
+            tips.append(f"{k}: {short(q)}")
+        self.queue.setItem(i, 3, cell(" · ".join(parts), BAD if qa_bad else None, "\n".join(tips)))
+        self.queue.setItem(i, 4, cell(mmss(rep.get("seconds", 0))))
+
+    def show_detail(self):
+        rows = self._sel_rows(self.queue)
+        if not rows or rows[0] not in self.reports:
+            self.detail.show_report(None); return
+        rep = self.reports[rows[0]]
+        labels = list(rep.get("dubs", {}))
+        if [self.detail_pick.itemText(k) for k in range(self.detail_pick.count())] != labels:
+            self.detail_pick.blockSignals(True); self.detail_pick.clear(); self.detail_pick.addItems(labels)
+            self.detail_pick.blockSignals(False)
+        lab = self.detail_pick.currentText() or (labels[0] if labels else "")
+        d = rep.get("dubs", {}).get(lab)
+        if d:
+            curve = d.get("verify", {}).get("curve")
+            self.detail.show_report({**d, "curve": curve or []})
+        self.check_text.setPlainText(check_text(rep))
+
+    # ---------------- run
+    def start(self, everything):
+        if self.worker and self.worker.isRunning():
+            return
+        work_root = os.path.join(APP_DIR, "work", "projects")
+        hardsub_dir = os.path.join(APP_DIR, "work", "hardsub_srt")
+        jobs = self.p.jobs(self.rows, work_root, hardsub_dir)
+        by_out = {j.name: j for j in jobs}
+        sel = []
+        for i, r in enumerate(self.rows):
+            picked = everything or self.queue.item(i, 0).checkState() == Qt.Checked or i in self._sel_rows(self.queue)
+            if picked and r["out"] in by_out and (self.redo.isChecked() or i not in self.reports):
+                sel.append((i, by_out[r["out"]]))
+                self.queue.setItem(i, 2, cell("queued", MUTED))
+        if not sel:
+            QMessageBox.information(self, "DubSync", "Nothing to do. Tick episodes (or select rows), or allow redoing finished ones.")
+            return
+        if not self.p.out_folder:
+            QMessageBox.warning(self, "DubSync", "Choose an output folder first."); return
+        self.bar.setMaximum(len(sel)); self.bar.setValue(0)
+        self.worker = Worker(sel, hardsub_dir, self.engine.currentText(), 0 if self.par.isChecked() else 1)
+        self.worker.progress.connect(self.on_progress)
+        self.worker.done.connect(self.on_done)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.finished.connect(self.on_finished)
+        for b in (self.all_b, self.start_b):
+            b.setEnabled(False)
+        self.stop_b.setEnabled(True)
+        self.worker.start()
+
+    def stop(self):
+        if self.worker:
+            self.worker.stop = True
+            self.stop_b.setEnabled(False)
+            self.status.setText("Stopping after the current episode…")
+
+    def on_progress(self, i, msg):
+        if i < 0:
+            self.status.setText(msg)
+            self.log.appendPlainText(msg)
+            return
+        self.queue.setItem(i, 2, cell("working…", ACCENT))
+        self.status.setText(f"{self.rows[i]['out']}: {msg}")
+        self.log.appendPlainText(f"[{self.rows[i]['out']}] {msg}")
+
+    def on_done(self, i, rep):
+        from .multi import summary
+        self.reports[i] = rep
+        self._show_status(i, rep)
+        self.bar.setValue(self.bar.value() + 1)
+        self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
+
+    def on_failed(self, i, err):
+        self.queue.setItem(i, 2, cell("failed", BAD))
+        self.bar.setValue(self.bar.value() + 1)
+        self.log.appendPlainText(f"[{self.rows[i]['out']}] ✗ {err}")
+
+    def on_finished(self):
+        for b in (self.all_b, self.start_b):
+            b.setEnabled(True)
+        self.stop_b.setEnabled(False)
+        self.status.setText("Idle")
+
+    def open_out(self):
+        d = self.p.out_folder
+        if d and os.path.isdir(d):
+            if os.name == "nt":
+                os.startfile(d)  # noqa
+            else:
+                subprocess.Popen(["xdg-open", d])
+
+    def open_project(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Open project", "", "DubSync project (*.json)")
+        if f:
+            self.p = Project.load(f)
+            self.series.setText(self.p.series); self.ref_bar.set(self.p.ref_folder); self.out_bar.set(self.p.out_folder)
+            self._load_dub(0); self.refresh_all()
+
+    def save_project(self):
+        f, _ = QFileDialog.getSaveFileName(self, "Save project", f"{self.p.series or 'project'}.json", "DubSync project (*.json)")
+        if f:
+            self._save(); self.p.save(f)
+
+
+def theme(app):
+    app.setStyle("Fusion")
+    pal = QPalette()
+    for role, c in ((QPalette.Window, BG), (QPalette.WindowText, TEXT), (QPalette.Base, SURFACE),
+                    (QPalette.AlternateBase, SURFACE2), (QPalette.Text, TEXT), (QPalette.Button, SURFACE),
+                    (QPalette.ButtonText, TEXT), (QPalette.Highlight, SELECT), (QPalette.HighlightedText, ON_ACCENT),
+                    (QPalette.ToolTipBase, SURFACE), (QPalette.ToolTipText, TEXT), (QPalette.PlaceholderText, MUTED)):
+        pal.setColor(role, c)
+    app.setPalette(pal)
+    app.setStyleSheet(QSS)
+
+
+def main():
+    app = QApplication(sys.argv)
+    theme(app)
+    w = Main(); w.show()
+    if os.environ.get("DUBSYNC_SCREENSHOT"):
+        from PySide6.QtCore import QTimer
+
+        def snap():
+            for i in range(w.tabs.count()):
+                w.tabs.setCurrentIndex(i); app.processEvents()
+                w.grab().save(os.environ["DUBSYNC_SCREENSHOT"].replace(".png", f"_{i}.png"))
+            app.quit()
+        QTimer.singleShot(900, snap)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

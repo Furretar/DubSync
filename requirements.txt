@@ -1,0 +1,9 @@
+# Python 3.11 or newer. Also needs ffmpeg/ffprobe (and mkvmerge from MKVToolNix for muxing) on PATH.
+numpy>=2.0
+scipy>=1.13
+Pillow>=10
+chrome-lens-py>=4.0
+PySide6>=6.6
+faster-whisper>=1.0
+soxr>=0.3
+opencc-python-reimplemented>=0.1.7
