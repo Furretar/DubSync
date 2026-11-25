@@ -33,13 +33,14 @@ class DubSource:
     lang: str = "cmn"
     default: bool = False
     stream: int = 0
-    pairing: str = "number"          # "number" (file names) or "audio" (fingerprints)
+    pairing: str = "number"          # kept for old project files; pairing is by episode number
     sub_mode: str = "embedded"
     sub_folder: str = ""
     sub_stream: int = 0
     sub_name: str = "Taiwan CHT (CC)"
     whisper: bool = True
     overrides: dict = field(default_factory=dict)   # ref path -> [dub paths] set by hand
+    sub_files: list = field(default_factory=list)   # subtitle files, row by row against dub_order()
 
     def files(self):
         if not os.path.isdir(self.folder):
@@ -68,13 +69,13 @@ class Project:
         return sorted(out, key=_ref_sort_key)
 
     def out_name(self, ref):
+        """Output name: the reference video's own file name."""
+        return os.path.splitext(os.path.basename(ref))[0]
+
+    @staticmethod
+    def episode_of(ref):
         n = episode_number(os.path.basename(ref))
-        m = re.search(r"S(\d+)E(\d+)", os.path.basename(ref))
-        ep = ep_label(n) if n is not None else os.path.splitext(os.path.basename(ref))[0]
-        if m and int(m.group(1)) == 0:
-            mv = re.search(r"Movie (\d+)", os.path.basename(ref))
-            ep = f"Movie {int(mv.group(1)):02d}" if mv else ep
-        return self.name_template.format(series=self.series or "Episode", ep=ep)
+        return ep_label(n) if n is not None else ""
 
     # -------- pairing
     def pair_by_number(self, dub):
@@ -101,19 +102,28 @@ class Project:
         """[{ref, out, dubs: {label: [paths]}}]"""
         table = {}
         for d in self.dubs:
-            if d.pairing == "audio" and cache_dir:
-                pairs = self.pair_by_audio(d, cache_dir, progress)
-            else:
-                pairs = self.pair_by_number(d)
+            pairs = self.pair_by_number(d)
             pairs.update(d.overrides)
             table[d.label] = pairs
         return [{"ref": r, "out": self.out_name(r), "dubs": {d.label: table[d.label].get(r, []) for d in self.dubs}}
                 for r in self.ref_files()]
 
     # -------- jobs
-    def sub_spec(self, dub, path, hardsub_dir):
+    @staticmethod
+    def dub_order(dub, rows):
+        """The dub's files in reference order: the left list of the subtitle tab."""
+        out = []
+        for r in rows:
+            for p in r["dubs"].get(dub.label) or []:
+                if p not in out:
+                    out.append(p)
+        return out
+
+    def sub_spec(self, dub, path, hardsub_dir, sub_map=None):
         if dub.sub_mode == "embedded":
             return f"embedded:{dub.sub_stream}"
+        if dub.sub_mode == "folder" and sub_map is not None and dub.sub_files:
+            return sub_map.get(path, "")     # the row the user lined up for this dub file
         if dub.sub_mode == "folder":
             n = episode_number(os.path.basename(path))
             if os.path.isdir(dub.sub_folder):
@@ -128,6 +138,7 @@ class Project:
     def jobs(self, rows, work_root, hardsub_dir):
         from .multi import MultiJob, Dub
         out = []
+        maps = {d.label: dict(zip(self.dub_order(d, rows), d.sub_files)) for d in self.dubs}
         for row in rows:
             dubs = []
             for d in self.dubs:
@@ -136,7 +147,7 @@ class Project:
                     continue
                 dubs.append(Dub(label=re.sub(r"\W+", "", d.label.lower()) or "dub", paths=paths, name=d.name,
                                 lang=d.lang, default=d.default, stream=d.stream,
-                                sub_paths=[self.sub_spec(d, p, hardsub_dir) for p in paths] if d.sub_mode != "none" else [],
+                                sub_paths=[self.sub_spec(d, p, hardsub_dir, maps[d.label]) for p in paths] if d.sub_mode != "none" else [],
                                 sub_name=d.sub_name))
             if dubs:
                 out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder,
@@ -151,9 +162,11 @@ class Project:
 
     @staticmethod
     def load(path):
+        """Unknown keys (from older or newer versions) are ignored."""
         d = json.load(open(path, encoding="utf-8"))
-        d["dubs"] = [DubSource(**x) for x in d.get("dubs", [])]
-        return Project(**d)
+        dk = set(DubSource.__dataclass_fields__)
+        d["dubs"] = [DubSource(**{k: v for k, v in x.items() if k in dk}) for x in d.get("dubs", [])] or [DubSource()]
+        return Project(**{k: v for k, v in d.items() if k in Project.__dataclass_fields__})
 
 
 def _ref_sort_key(p):

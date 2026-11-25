@@ -18,8 +18,16 @@ def episode_number(filename):
     nums = [n for n in _NUM.findall(stem) if n not in _SKIP]
     if not nums:
         return None
-    # "[001]" or " - 001" style wins; otherwise the last number
-    for pat in (r"\[(\d{1,4}(?:\.5)?)\]", r"[-_ ](?:E|EP|第)?(\d{1,4}(?:\.5)?)(?:話|集)?(?:\s|$|\[|\()"):
+    # "[001]" wins, then the first " - 001 - " (a title after it may hold numbers too:
+    # "Naruto - 027 - The Chunin Exam Stage 2"), then " - 001" style, else the last number
+    for pat in (r"\[(\d{1,4}(?:\.5)?)\]",):
+        m = [x for x in re.findall(pat, stem) if x not in _SKIP]
+        if m:
+            return float(m[-1])
+    m = re.search(r"\s-\s(?:E|EP)?(\d{1,4}(?:\.5)?)\s-\s", stem, flags=re.I)
+    if m and m.group(1) not in _SKIP:
+        return float(m.group(1))
+    for pat in (r"[-_ ](?:E|EP|第)?(\d{1,4}(?:\.5)?)(?:話|集)?(?:\s|$|\[|\()",):
         m = re.findall(pat, stem, flags=re.I)
         m = [x for x in m if x not in _SKIP]
         if m:
