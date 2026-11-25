@@ -59,6 +59,7 @@ class Project:
     gap_fill: str = "ref"
     whisper_model: str = "small"
     dubs: list = field(default_factory=lambda: [DubSource()])
+    ref_skip: list = field(default_factory=list)    # reference files removed by hand (Delete key)
 
     # -------- files
     def ref_files(self):
@@ -67,7 +68,8 @@ class Project:
         out = []
         for r, _, fs in os.walk(self.ref_folder):
             out += [os.path.join(r, f) for f in fs if f.lower().endswith(AUDIO_EXT) and not f.endswith(".part")]
-        return sorted(out, key=_ref_sort_key)
+        skip = set(self.ref_skip)
+        return sorted((p for p in out if p not in skip), key=_ref_sort_key)
 
     def out_name(self, ref):
         """Output name: the reference video's own file name."""

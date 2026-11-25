@@ -67,12 +67,14 @@ def process(job, progress=None, force=False):
     os.makedirs(job.out_dir, exist_ok=True)
     cache = os.path.join(os.path.dirname(job.work_dir.rstrip("\\/")), "cache")
     ref_stream = pick_stream(job.ref, list(job.ref_langs))
+    log("ref", "decoding")
     ref = decode(job.ref, stream=ref_stream, cache_dir=cache)
     report = {"name": job.name, "ref": job.ref, "dubs": {}}
     audios, subtracks = [], []
     heard = {}                       # dub label -> its transcript text (cross-dub check)
     for d in job.dubs:
         R = {"paths": d.paths}
+        log(d.label, "decoding")
         parts = [decode(p, stream=d.stream, cache_dir=cache) for p in d.paths]
         starts = np.cumsum([0] + [len(x) / 8000 for x in parts[:-1]])
         dub = np.concatenate(parts)

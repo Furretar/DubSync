@@ -8,7 +8,7 @@ import time
 import traceback
 
 from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF, QSize, QEvent, QRect, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QFont, QPalette, QPolygonF, QIcon
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QPalette, QPolygonF, QIcon, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox, QCheckBox,
@@ -269,12 +269,47 @@ def table(headers, stretch=()):
     return t
 
 
+def on_delete(widget, fn):
+    """Delete or Backspace while the widget has focus calls fn (removes the selected rows)."""
+    for key in (Qt.Key_Delete, Qt.Key_Backspace):
+        QShortcut(QKeySequence(key), widget, fn, context=Qt.WidgetWithChildrenShortcut)
+
+
 def cell(text, color=None, tip=None):
     it = QTableWidgetItem(text)
     if color is not None:
         it.setForeground(color)
     if tip:
         it.setToolTip(tip)
+    return it
+
+
+PCT = Qt.UserRole + 1      # item data: percent done (None = plain text, no bar)
+
+
+class ProgressDelegate(QStyledItemDelegate):
+    """A yellow bar filling the cell with "NN% · step" over it (like MKV Muxing Batch GUI)."""
+
+    def paint(self, p, opt, idx):
+        pct = idx.data(PCT)
+        if pct is None:
+            return super().paint(p, opt, idx)
+        r = opt.rect.adjusted(4, 4, -4, -4)
+        p.save(); p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen); p.setBrush(SURFACE2); p.drawRoundedRect(QRectF(r), 4, 4)
+        fill = QRect(r.left(), r.top(), round(r.width() * max(0, min(100, pct)) / 100), r.height())
+        fg = idx.data(Qt.ForegroundRole)
+        bar = fg.color() if fg is not None and fg.color() == BAD else ACCENT
+        p.setClipRect(fill); p.setBrush(bar); p.drawRoundedRect(QRectF(r), 4, 4)
+        text = idx.data(Qt.DisplayRole) or ""
+        p.setClipRect(fill); p.setPen(ON_ACCENT); p.drawText(r, Qt.AlignCenter, text)
+        p.setClipRect(QRect(fill.right() + 1, r.top(), r.right() - fill.right(), r.height()))
+        p.setPen(TEXT); p.drawText(r, Qt.AlignCenter, text)
+        p.restore()
+
+
+def bar_cell(pct, text, color=None):
+    it = cell(text, color); it.setData(PCT, pct)
     return it
 
 
@@ -469,6 +504,7 @@ class Main(QMainWindow):
         self.reports = {}
         self.worker = None
         self.track_cache, self.probing, self.probe_workers = {}, set(), []
+        self.run_dubs = {}
         self._match_timer = QTimer(self); self._match_timer.setSingleShot(True)
         self._match_timer.timeout.connect(lambda: self.fill_match())
 
@@ -494,10 +530,12 @@ class Main(QMainWindow):
     def _tab_reference(self):
         w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.ref_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         self.ref_bar = FolderBar("Reference video"); self.ref_bar.set(self.p.ref_folder)
-        self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), self.refresh_all()))
+        self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), setattr(self.p, "ref_skip", []),
+                                               self.refresh_all()))
         hint = QLabel("The release whose video, audio and subtitles are kept; dubs are synced onto its "
                       "timeline. Output files are named after these files."); hint.setObjectName("muted"); hint.setWordWrap(True)
         self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
+        on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
         v.addWidget(card(self.ref_bar, hint)); v.addWidget(self.ref_table, 1)
         return w
 
@@ -542,6 +580,7 @@ class Main(QMainWindow):
         drop_hint = QLabel("Drop the dub's video or audio files here: the folder is set and the language is read from the first "
                            "file's first audio track. Files without a matching audio track are shown in red.")
         drop_hint.setObjectName("muted"); drop_hint.setWordWrap(True)
+        on_delete(self.match, self._remove_dub_files)
         v.addLayout(top); v.addWidget(card(self.dub_bar, name_row, lrow, drop_hint)); v.addWidget(self.match, 1)
         return w
 
@@ -601,19 +640,17 @@ class Main(QMainWindow):
         self.par.setToolTip("Process several episodes at once: as many as the CPU and free memory allow "
                             "(about 3.5 GB per episode). Off = one episode at a time.")
         g.addWidget(QLabel("Whisper")); g.addWidget(self.wmodel); g.addSpacing(18); g.addWidget(self.par); g.addStretch(1)
-        self.queue = table(["", "Episode", "Status", "Result", "Time"], stretch=(3,))
+        self.queue = table(["", "Episode", "Progress", "Result", "Time"], stretch=(3,))
+        self.queue.setItemDelegateForColumn(2, ProgressDelegate(self.queue))
+        self.queue.horizontalHeader().setSectionResizeMode(2, QHeaderView.Interactive); self.queue.setColumnWidth(2, 300)
         self.queue.itemSelectionChanged.connect(self.show_detail)
+        on_delete(self.queue, lambda: self._remove_refs(self._sel_rows(self.queue)))
         act = QHBoxLayout()
-        self.start_b = QPushButton("Sync selected"); self.start_b.clicked.connect(lambda: self.start(False))
-        self.all_b = QPushButton("Sync all"); self.all_b.setObjectName("primary"); self.all_b.clicked.connect(lambda: self.start(True))
-        self.redo = QCheckBox("Redo finished")
-        self.stop_b = QPushButton("Stop after current"); self.stop_b.setEnabled(False); self.stop_b.clicked.connect(self.stop)
-        self.bar = QProgressBar(); self.bar.setTextVisible(False); self.bar.setMaximumWidth(260)
+        self.run_b = QPushButton("Run"); self.run_b.setObjectName("primary"); self.run_b.setMinimumWidth(110)
+        self.run_b.setToolTip("Runs the ticked episodes (again, if already done); with none ticked, every episode not done yet.")
+        self.run_b.clicked.connect(self.run_clicked)
         self.status = QLabel(""); self.status.setObjectName("muted")
-        openb = QPushButton("Open folder"); openb.clicked.connect(self.open_out)
-        for x in (self.all_b, self.start_b, self.redo, self.stop_b):
-            act.addWidget(x)
-        act.addSpacing(12); act.addWidget(self.status, 1); act.addWidget(self.bar); act.addWidget(openb)
+        act.addWidget(self.status, 1); act.addWidget(self.run_b)
         self.detail_pick = QComboBox(); self.detail_pick.currentIndexChanged.connect(self.show_detail)
         self.detail = DetailView()
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(5000)
@@ -644,6 +681,7 @@ class Main(QMainWindow):
         row.addWidget(scan); row.addWidget(self.chk_all); row.addSpacing(12); row.addWidget(self.chk_status, 1)
         self.chk_table = table(["Item", "Dub", "Verdict", "Heard", "Covered", "No dub", "Why"], stretch=(6,))
         self.chk_table.itemSelectionChanged.connect(self._chk_detail)
+        on_delete(self.chk_table, self._remove_checks)
         self.chk_detail = QPlainTextEdit(); self.chk_detail.setReadOnly(True)
         split = QSplitter(Qt.Vertical); split.addWidget(self.chk_table); split.addWidget(self.chk_detail)
         split.setSizes([520, 260])
@@ -723,6 +761,8 @@ class Main(QMainWindow):
         if d is None:
             return
         setattr(d, k, v)
+        if k == "folder":
+            d.overrides = {}                     # a new folder brings back removed files
         if k == "folder" and v and not d.lang:
             self._language_from_files(d.files())
         if k == "name":
@@ -976,10 +1016,41 @@ class Main(QMainWindow):
             else:
                 self.match.setItem(i, 3, cell(" + ".join(used)))
 
+    def _busy(self):
+        if self.worker and self.worker.isRunning():
+            self.status.setText("Files cannot be removed while running.")
+            return True
+        return False
+
+    def _remove_refs(self, rows):
+        """Reference episodes removed from the project (re-choosing the folder brings them back)."""
+        if not rows or self._busy():
+            return
+        refs = self.p.ref_files()
+        self.p.ref_skip += [refs[i] for i in rows if i < len(refs)]
+        self.refresh_all()
+
+    def _remove_dub_files(self):
+        """The selected episodes' dub files are left out (re-choosing the folder brings them back)."""
+        d = self.cur_dub()
+        rows = self._sel_rows(self.match)
+        if d is None or not rows or self._busy():
+            return
+        for i in rows:
+            d.overrides[self.rows[i]["ref"]] = []
+        self.refresh_all()
+
+    def _remove_checks(self):
+        rows = self._sel_rows(self.chk_table)
+        for i in reversed(rows):
+            self.chk_table.removeRow(i)
+            del self.chk_reports[i]
+
     def _sel_rows(self, t):
         return sorted({i.row() for i in t.selectedItems()})
 
     def fill_queue(self):
+        self.reports = {}
         self.queue.setRowCount(len(self.rows))
         for i, r in enumerate(self.rows):
             chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled); chk.setCheckState(Qt.Unchecked)
@@ -1009,7 +1080,7 @@ class Main(QMainWindow):
         from .subqa import short
         qa_bad = [k for k, d in rep.get("dubs", {}).items() if (d.get("qa") or {}).get("verdict") == "check"]
         ok = rep.get("ok") and not qa_bad
-        self.queue.setItem(i, 2, cell("synced ✓" if ok else "check", OK if ok else BAD))
+        self.queue.setItem(i, 2, bar_cell(100, "100% · Done ✓" if ok else "100% · Done, check", None if ok else BAD))
         parts, tips = [], []
         for k, d in rep.get("dubs", {}).items():
             v = d.get("verify", {})
@@ -1041,9 +1112,13 @@ class Main(QMainWindow):
         self.check_text.setPlainText(check_text(rep))
 
     # ---------------- run
-    def start(self, everything):
+    def run_clicked(self):
         if self.worker and self.worker.isRunning():
-            return
+            self.stop()
+        else:
+            self.start()
+
+    def start(self):
         work_root = os.path.join(APP_DIR, "work", "projects")
         hardsub_dir = os.path.join(APP_DIR, "work", "hardsub_srt")
         for r in self.rows:                       # tracks of files not probed yet
@@ -1053,68 +1128,80 @@ class Main(QMainWindow):
                         self.track_cache[f] = audio_tracks(f)
         jobs = self.p.jobs(self.rows, work_root, hardsub_dir, tracks_of=lambda f: self.track_cache.get(f, []))
         by_out = {j.name: j for j in jobs}
-        sel = []
-        for i, r in enumerate(self.rows):
-            picked = everything or self.queue.item(i, 0).checkState() == Qt.Checked or i in self._sel_rows(self.queue)
-            if picked and r["out"] in by_out and (self.redo.isChecked() or i not in self.reports):
-                sel.append((i, by_out[r["out"]]))
-                self.queue.setItem(i, 2, cell("queued", MUTED))
+        ticked = [i for i in range(len(self.rows)) if self.queue.item(i, 0).checkState() == Qt.Checked]
+        todo = ticked or [i for i in range(len(self.rows)) if i not in self.reports]
+        sel = [(i, by_out[self.rows[i]["out"]]) for i in todo if self.rows[i]["out"] in by_out]
         if not sel:
-            QMessageBox.information(self, "DubSync", "Nothing to do. Tick episodes (or select rows), or allow redoing finished ones.")
+            QMessageBox.information(self, "DubSync", "Nothing to do: every episode with a dub is done. "
+                                    "Tick episodes to run them again.")
             return
         if not self.p.out_folder:
             QMessageBox.warning(self, "DubSync", "Choose an output folder first."); return
-        self.bar.setMaximum(len(sel)); self.bar.setValue(0)
+        self.run_dubs = {i: [d.label for d in job.dubs] for i, job in sel}
+        for i, _ in sel:
+            self.queue.setItem(i, 2, bar_cell(0, "Queued"))
         self.worker = Worker(sel, hardsub_dir, "DubSync extractor", 0 if self.par.isChecked() else 1)
         self.worker.progress.connect(self.on_progress)
         self.worker.done.connect(self.on_done)
         self.worker.failed.connect(self.on_failed)
         self.worker.finished.connect(self.on_finished)
-        for b in (self.all_b, self.start_b):
-            b.setEnabled(False)
-        self.stop_b.setEnabled(True)
+        self.run_b.setText("Stop")
         self.worker.start()
 
     def stop(self):
         if self.worker:
             self.worker.stop = True
-            self.stop_b.setEnabled(False)
-            self.status.setText("Stopping after the current episode…")
+            self.run_b.setEnabled(False)
+            self.status.setText("Stopping after the episodes already running…")
 
     def on_progress(self, i, msg):
         if i < 0:
             self.status.setText(msg)
             self.log.appendPlainText(msg)
             return
-        self.queue.setItem(i, 2, cell("working…", ACCENT))
-        self.status.setText(f"{self.rows[i]['out']}: {msg}")
+        pct, step = self._step(i, msg)
+        old = self.queue.item(i, 2)
+        if old is not None and old.data(PCT) is not None and pct < old.data(PCT):
+            pct = old.data(PCT)          # a sub-step message: keep the bar where it is
+        self.queue.setItem(i, 2, bar_cell(pct, f"{pct}% · {step}"))
         self.log.appendPlainText(f"[{self.rows[i]['out']}] {msg}")
+
+    # share of an episode each step starts at: reference decode, then per dub
+    # decode -> align -> repair -> render -> whisper, then the mux
+    DUB_STEPS = {"decoding": (0, "decoding"), "aligning": (10, "aligning"), "repair": (50, "repairing gaps"),
+                 "rendering": (60, "rendering audio"), "whisper": (75, "checking subtitles (Whisper)")}
+
+    def _step(self, i, msg):
+        lab, _, what = msg.partition(": ")
+        labels = self.run_dubs.get(i, [])
+        if lab == "ref":
+            return 1, "decoding reference"
+        if lab == "mux":
+            return 95, "writing mkv"
+        if lab in labels:
+            key = next((k for k in self.DUB_STEPS if what.startswith(k)), None)
+            if key:
+                base, name = self.DUB_STEPS[key]
+                n = len(labels); k = labels.index(lab)
+                pct = 3 + round(92 * (k + base / 100) / n)
+                return pct, (f"Track {k + 1}: " if n > 1 else "") + name
+        if msg.startswith("extracting subtitles"):
+            return 0, "extracting burned-in subtitles"
+        return 0, msg[:60]
 
     def on_done(self, i, rep):
         from .multi import summary
         self.reports[i] = rep
         self._show_status(i, rep)
-        self.bar.setValue(self.bar.value() + 1)
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
 
     def on_failed(self, i, err):
-        self.queue.setItem(i, 2, cell("failed", BAD))
-        self.bar.setValue(self.bar.value() + 1)
+        self.queue.setItem(i, 2, bar_cell(100, "Failed", BAD))
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✗ {err}")
 
     def on_finished(self):
-        for b in (self.all_b, self.start_b):
-            b.setEnabled(True)
-        self.stop_b.setEnabled(False)
-        self.status.setText("Idle")
-
-    def open_out(self):
-        d = self.p.out_folder
-        if d and os.path.isdir(d):
-            if os.name == "nt":
-                os.startfile(d)  # noqa
-            else:
-                subprocess.Popen(["xdg-open", d])
+        self.run_b.setText("Run"); self.run_b.setEnabled(True)
+        self.status.setText("")
 
 
 def theme(app):
