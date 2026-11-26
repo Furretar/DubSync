@@ -261,12 +261,23 @@ def table(headers, stretch=()):
     return t
 
 
+TOP, BOTTOM = -10 ** 9, 10 ** 9
+
+
 def move_block(items, rows, step):
     """items with the selected rows moved one place up (-1) or down (+1) as a block:
     (new items, new rows); unchanged when the block already touches that end."""
     rows = sorted(rows)
-    if not rows or (step < 0 and rows[0] == 0) or (step > 0 and rows[-1] == len(items) - 1):
+    if not rows:
         return list(items), rows
+    if abs(step) == 1 and ((step < 0 and rows[0] == 0) or (step > 0 and rows[-1] == len(items) - 1)):
+        return list(items), rows
+    if abs(step) > 1:                       # TOP / BOTTOM: the block goes to that end
+        block = [items[r] for r in rows]
+        rest = [x for k, x in enumerate(items) if k not in set(rows)]
+        if step < 0:
+            return block + rest, list(range(len(block)))
+        return rest + block, list(range(len(rest), len(items)))
     sel = set(rows)
     out = list(items)
     for r in (rows if step < 0 else reversed(rows)):
@@ -293,8 +304,10 @@ class ClearButton(QPushButton):
         self.what = what
         self.moves = []
         if move:
-            self.moves = [icon_button("move-up.svg", "Move the selected up (Ctrl+Up)", lambda: move(-1)),
-                          icon_button("move-down.svg", "Move the selected down (Ctrl+Down)", lambda: move(1))]
+            self.moves = [icon_button("move-top.svg", "Move the selected to the top (Ctrl+Shift+Up)", lambda: move(TOP)),
+                          icon_button("move-up.svg", "Move the selected up (Ctrl+Up)", lambda: move(-1)),
+                          icon_button("move-down.svg", "Move the selected down (Ctrl+Down)", lambda: move(1)),
+                          icon_button("move-bottom.svg", "Move the selected to the bottom (Ctrl+Shift+Down)", lambda: move(BOTTOM))]
         self.set_selected(False)
 
     def set_selected(self, sel):
@@ -317,9 +330,11 @@ class ClearButton(QPushButton):
 
 
 def on_move(widget, fn):
-    """Ctrl+Up / Ctrl+Down while the widget has focus: fn(-1) / fn(1)."""
+    """Ctrl+Up / Ctrl+Down while the widget has focus: fn(-1) / fn(1); with Shift: to the top / bottom."""
     QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Up), widget, lambda: fn(-1), context=Qt.WidgetWithChildrenShortcut)
     QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Down), widget, lambda: fn(1), context=Qt.WidgetWithChildrenShortcut)
+    QShortcut(QKeySequence(Qt.CTRL | Qt.SHIFT | Qt.Key_Up), widget, lambda: fn(TOP), context=Qt.WidgetWithChildrenShortcut)
+    QShortcut(QKeySequence(Qt.CTRL | Qt.SHIFT | Qt.Key_Down), widget, lambda: fn(BOTTOM), context=Qt.WidgetWithChildrenShortcut)
 
 
 def select_rows(view, rows):
