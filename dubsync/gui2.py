@@ -809,8 +809,11 @@ class Main(QMainWindow):
         self.queue.itemSelectionChanged.connect(self.show_detail)
         on_delete(self.queue, lambda: self._remove_refs(self._sel_rows(self.queue)))
         act = QHBoxLayout()
-        self.run_b = QPushButton("Run"); self.run_b.setObjectName("primary"); self.run_b.setMinimumWidth(110)
-        self.run_b.setToolTip("Runs the ticked episodes (again, if already done); with none ticked, every episode not done yet.")
+        self.run_b = QPushButton("Run All"); self.run_b.setObjectName("primary"); self.run_b.setMinimumWidth(120)
+        self.run_b.setToolTip("Run All: every episode not done yet. Run Selected: the selected or ticked "
+                              "episodes (again, if already done).")
+        self.queue.itemSelectionChanged.connect(self._run_label)
+        self.queue.itemChanged.connect(lambda it: self._run_label() if it.column() == 0 else None)
         self.run_b.clicked.connect(self.run_clicked)
         self.status = QLabel(""); self.status.setObjectName("muted")
         act.addWidget(self.status, 1); act.addWidget(self.run_b)
@@ -1543,6 +1546,17 @@ class Main(QMainWindow):
         self.check_text.setPlainText(check_text(rep))
 
     # ---------------- run
+    def _picked_rows(self):
+        """Selected or ticked episodes in the queue."""
+        ticked = {i for i in range(self.queue.rowCount())
+                  if self.queue.item(i, 0) is not None and self.queue.item(i, 0).checkState() == Qt.Checked}
+        return sorted(ticked | set(self._sel_rows(self.queue)))
+
+    def _run_label(self):
+        if self.worker and self.worker.isRunning():
+            return
+        self.run_b.setText("Run Selected" if self._picked_rows() else "Run All")
+
     def run_clicked(self):
         if self.worker and self.worker.isRunning():
             self.stop()
@@ -1569,7 +1583,7 @@ class Main(QMainWindow):
         jobs = self.p.jobs(self.rows, work_root, hardsub_dir, tracks_of=lambda f: self.track_cache.get(f, []),
                            subs_of=lambda f: self.sub_cache.get(f, []))
         by_out = {j.name: j for j in jobs}
-        ticked = [i for i in range(len(self.rows)) if self.queue.item(i, 0).checkState() == Qt.Checked]
+        ticked = self._picked_rows()
         todo = ticked or [i for i in range(len(self.rows)) if i not in self.reports]
         sel = [(i, by_out[self.rows[i]["out"]]) for i in todo if self.rows[i]["out"] in by_out]
         if not sel:
@@ -1649,7 +1663,7 @@ class Main(QMainWindow):
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✗ {err}")
 
     def on_finished(self):
-        self.run_b.setText("Run"); self.run_b.setEnabled(True)
+        self.run_b.setEnabled(True); self._run_label()
         self.status.setText("")
 
 
