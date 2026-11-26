@@ -326,9 +326,10 @@ class ClearButton(QPushButton):
             b.setVisible(v and self.selected)
 
     def row(self):
-        h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.addStretch(1)
+        h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(2)
         for b in self.extra + self.moves + [self]:
             h.addWidget(b)
+        h.addStretch(1)
         return h
 
 
@@ -621,7 +622,7 @@ class Main(QMainWindow):
         on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
         self.ref_clear = ClearButton("reference files", move=self._ref_move, sort=self._ref_sort); self.ref_clear.clicked.connect(self._ref_trash)
         self.ref_table.itemSelectionChanged.connect(lambda: self.ref_clear.set_selected(bool(self.ref_table.selectedItems())))
-        v.addWidget(card(self.ref_bar, self.ref_clear.row(), hint)); v.addWidget(self.ref_table, 1)
+        v.addWidget(card(self.ref_bar, hint)); v.addLayout(self.ref_clear.row()); v.addWidget(self.ref_table, 1)
         return w
 
     # ---------------- Dubs
@@ -669,7 +670,7 @@ class Main(QMainWindow):
         on_delete(self.match, self._remove_dub_files)
         on_move(self.match, self._dub_move)
         self.match.itemSelectionChanged.connect(lambda: self.dub_clear.set_selected(bool(self.match.selectedItems())))
-        v.addLayout(top); v.addWidget(card(self.dub_bar, self.dub_clear.row(), name_row, lrow, drop_hint)); v.addWidget(self.match, 1)
+        v.addLayout(top); v.addWidget(card(self.dub_bar, name_row, lrow, drop_hint)); v.addLayout(self.dub_clear.row()); v.addWidget(self.match, 1)
         return w
 
     # ---------------- Subtitles
@@ -701,7 +702,12 @@ class Main(QMainWindow):
         lv.addWidget(self.sub_left)
         rv = QVBoxLayout(); rv.addWidget(QLabel("Subtitle files (drop files here; drag to reorder; Delete removes)"))
         self.sub_right = DropList(); self.sub_right.changed.connect(self._sub_files_changed)
-        rv.addWidget(self.sub_right)
+        self.sub_clear = ClearButton("subtitle files", move=self._sub_move, sort=self._sub_sort); self.sub_clear.clicked.connect(self._sub_trash)
+        bar = QWidget(); bar.setLayout(self.sub_clear.row())
+        rv.addWidget(bar); rv.addWidget(self.sub_right)
+        pad = QWidget(); pad.setFixedHeight(bar.sizeHint().height())    # keeps the left list level with the right one
+        bar.setFixedHeight(bar.sizeHint().height())
+        lv.insertWidget(1, pad)
         # the two lists scroll together so each row stays beside its dub file
         self.sub_left.verticalScrollBar().valueChanged.connect(self.sub_right.verticalScrollBar().setValue)
         self.sub_right.verticalScrollBar().valueChanged.connect(self.sub_left.verticalScrollBar().setValue)
@@ -712,10 +718,9 @@ class Main(QMainWindow):
             b_ = QPushButton(text); b_.clicked.connect(fn); bv.addWidget(b_)
         bv.addStretch(1)
         ph.addLayout(lv, 1); ph.addLayout(rv, 1); ph.addLayout(bv)
-        self.sub_clear = ClearButton("subtitle files", move=self._sub_move, sort=self._sub_sort); self.sub_clear.clicked.connect(self._sub_trash)
         on_move(self.sub_right, self._sub_move)
         self.sub_right.itemSelectionChanged.connect(lambda: self.sub_clear.set_selected(bool(self.sub_right.selectedItems())))
-        v.addLayout(top); v.addWidget(card(hint, g, self.sub_clear.row())); v.addWidget(self.sub_panel, 1)
+        v.addLayout(top); v.addWidget(card(hint, g)); v.addWidget(self.sub_panel, 1)
         v.addStretch(0)      # keeps the settings at the top while the file lists are hidden
         return w
 
