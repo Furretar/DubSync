@@ -1036,7 +1036,14 @@ class Main(QMainWindow):
         self.bottom_tabs = dt
         split = QSplitter(Qt.Vertical)
         top = QWidget(); tv = QVBoxLayout(top); tv.setContentsMargins(0, 0, 0, 0)
-        tv.addWidget(card(self.out_bar, g)); tv.addWidget(self.queue, 1); tv.addLayout(act)
+        crow = QHBoxLayout()
+        self.cache_label = QLabel("Cache size: …"); self.cache_label.setObjectName("muted")
+        self.cache_label.setToolTip("Decoded audio, alignments, synced dub tracks and transcripts kept so "
+                                    "an episode is written again quickly")
+        clear_b = QPushButton("Clear Cache"); clear_b.clicked.connect(self.clear_cache)
+        crow.addWidget(self.cache_label); crow.addSpacing(12); crow.addWidget(clear_b); crow.addStretch(1)
+        tv.addWidget(card(self.out_bar, g, crow)); tv.addWidget(self.queue, 1); tv.addLayout(act)
+        QTimer.singleShot(0, self.update_cache_size)
         split.addWidget(top); split.addWidget(dt); split.setSizes([520, 300])
         v.addWidget(split, 1)
         return w
@@ -1646,6 +1653,44 @@ class Main(QMainWindow):
             self._save(); self._load_dub(self.dub_pick.currentIndex()); self.fill_match()
         self.bg("tracks-dub", "Reading tracks", lambda: mkv_tracks(f), show)
 
+    # -------- cache: the work folder of the GUI's runs
+    def _cache_root(self):
+        return os.path.join(APP_DIR, "work", "projects")
+
+    def update_cache_size(self):
+        root = self._cache_root()
+
+        def size():
+            n = 0
+            for d, _, fs in os.walk(root):
+                for f in fs:
+                    try:
+                        n += os.path.getsize(os.path.join(d, f))
+                    except OSError:
+                        pass
+            return n
+        self.bg("cache", "Measuring the cache", size,
+                lambda n: self.cache_label.setText(f"Cache size: {n / 1024 ** 3:.2f} GB" if n >= 1024 ** 3 / 10
+                                                   else f"Cache size: {n / 1024 ** 2:.0f} MB"))
+
+    def clear_cache(self):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "DubSync", "The cache cannot be cleared while running."); return
+        if QMessageBox.question(self, "DubSync", "Clear the cache? Episodes written again are then synced "
+                                "from the start (the output files are not touched).") != QMessageBox.Yes:
+            return
+        root = self._cache_root()
+
+        def clear():
+            for d, _, fs in os.walk(root):
+                for f in fs:
+                    if f != "report.json":          # finished episodes stay shown as done
+                        try:
+                            os.remove(os.path.join(d, f))
+                        except OSError:
+                            pass
+        self.bg("cache-clear", "Clearing the cache", clear, lambda _: self.update_cache_size())
+
     def _first_ref_dir(self):
         """Folder of the first reference file (the files may come from several folders)."""
         return os.path.dirname(self.rows[0]["ref"]) if self.rows else ""
@@ -1940,6 +1985,7 @@ class Main(QMainWindow):
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✗ {err}")
 
     def on_finished(self):
+        self.update_cache_size()
         self.run_b.setEnabled(True); self._run_label()
         self.status.setText("")
 
