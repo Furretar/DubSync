@@ -525,6 +525,15 @@ class TimelineDelegate(QStyledItemDelegate):
         for a, b in merged:
             x0 = r.left() + a * r.width(); x1 = r.left() + b * r.width()
             p.fillRect(QRectF(x0, r.top(), max(1.0, x1 - x0), r.height()), ACCENT)
+        # a black notch (from the top and the bottom) where one dub segment ends and the next
+        # starts: the dub was cut there, even when no audio is missing
+        spans = sorted(idx.data(SPANS) or [])
+        nh = max(2.0, r.height() * 0.3)
+        for (a1, b1), (a2, b2) in zip(spans, spans[1:]):
+            if a2 - b1 < px:
+                x = r.left() + a2 * r.width()
+                p.fillRect(QRectF(x - 1, r.top(), 2, nh), QColor("#000000"))
+                p.fillRect(QRectF(x - 1, r.bottom() - nh, 2, nh), QColor("#000000"))
         p.restore()
 
 
