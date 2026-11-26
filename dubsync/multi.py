@@ -39,6 +39,7 @@ class MultiJob:
     gap_fill: str = "ref"
     whisper_model: str = "small"
     use_whisper: bool = True
+    overwrite: bool = False          # replace the reference file with the result (out_dir = its folder)
 
 
 def _key(*parts):
@@ -126,7 +127,7 @@ def process(job, progress=None, force=False):
                 final, st_ = subs.refine_with_transcript(mapped, chars)
                 R["subs"] = {k: v for k, v in st_.items() if k != "offset_curve"}
                 R["qa"] = subqa.check(final, chars)
-            sp = os.path.join(job.out_dir, f"{job.name}.{d.label}.srt")
+            sp = os.path.join(job.work_dir if job.overwrite else job.out_dir, f"{job.name}.{d.label}.srt")
             subs.write_srt(final, sp)
             subtracks.append((sp, d.lang, d.sub_name, False))
         # stretches of the episode with no dub audio (Japanese fill instead)
@@ -151,7 +152,15 @@ def process(job, progress=None, force=False):
     if audios:
         log("mux", "writing mkv")
         out = os.path.join(job.out_dir, job.name + ".mkv")
+        if job.overwrite:
+            # the reference is read while muxing: write beside it, then replace it
+            final, out = out, os.path.join(job.out_dir, job.name + ".dubsync-tmp.mkv")
         render.mux_multi(job.ref, audios, subtracks, out)
+        if job.overwrite:
+            os.replace(out, final)
+            if os.path.abspath(job.ref) != os.path.abspath(final):
+                os.remove(job.ref)          # e.g. an .mp4 reference: the .mkv replaces it
+            out = final
         report["output"] = out
     report["ok"] = all(r["ok"] for r in report["dubs"].values()) if report["dubs"] else False
     report["seconds"] = round(time.time() - t0)

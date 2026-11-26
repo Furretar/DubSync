@@ -793,7 +793,7 @@ class Main(QMainWindow):
     # ---------------- Sync & Mux
     def _tab_run(self):
         w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.out_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
-        self.out_bar = FolderBar("Output folder"); self.out_bar.set(self.p.out_folder)
+        self.out_bar = FolderBar("Output folder", "Same Directory, Overwrite Reference Files"); self.out_bar.set(self.p.out_folder)
         self.out_bar.changed.connect(lambda t: (setattr(self.p, "out_folder", t), self._save()))
         g = QHBoxLayout()
         self.wmodel = QComboBox(); self.wmodel.addItems(["small", "medium"])
@@ -1577,7 +1577,14 @@ class Main(QMainWindow):
                                     "Tick episodes to run them again.")
             return
         if not self.p.out_folder:
-            QMessageBox.warning(self, "DubSync", "Choose an output folder first."); return
+            box = QMessageBox(QMessageBox.Warning, "DubSync",
+                              f"No output folder is set: the {len(sel)} reference file(s) will be overwritten "
+                              "with the synced files (same folder and name, as .mkv).\n\n"
+                              "The original files cannot be recovered. Continue?",
+                              QMessageBox.Yes | QMessageBox.Cancel, self)
+            box.setDefaultButton(QMessageBox.Cancel)
+            if box.exec() != QMessageBox.Yes:
+                return
         self.run_dubs = {i: [d.label for d in job.dubs] for i, job in sel}
         for i, _ in sel:
             self.queue.setItem(i, 2, bar_cell(0, "Queued"))

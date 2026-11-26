@@ -207,7 +207,8 @@ class Project:
                                 sub_paths=self.sub_paths(d, paths, hardsub_dir, maps[d.label], subs_of),
                                 sub_name=d.sub_name))
             if dubs:
-                out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder,
+                out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder or os.path.dirname(row["ref"]),
+                                    overwrite=not self.out_folder,
                                     work_dir=os.path.join(work_root, re.sub(r'[\\/:*?"<>|]', "_", row["out"])),
                                     gap_fill=self.gap_fill, whisper_model=self.whisper_model,
                                     use_whisper=any(d.whisper for d in self.dubs)))
