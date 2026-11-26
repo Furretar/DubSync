@@ -55,20 +55,28 @@ def first_audio_language(path):
     return normalize(out.strip().splitlines()[0] if out.strip() else "")
 
 
-def audio_tracks(path):
-    """[{"lang": ISO 639-3 or "", "raw": tag as written, "title": track name}] for each audio
-    track of a media file, in order (index 0 = the first audio track)."""
+def stream_tracks(path, kind="a"):
+    """[{"lang": ISO 639-3 or "", "raw": tag as written, "title": track name}] for each track of
+    one kind ("a" audio, "s" subtitles) of a media file, in order (index 0 = the first)."""
     import json
     try:
-        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+        out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", kind, "-show_entries",
                               "stream=index:stream_tags=language,title", "-of", "json", path],
                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
         streams = json.loads(out or "{}").get("streams", [])
     except (OSError, subprocess.SubprocessError, ValueError):
         return []
     res = []
-    for s in streams:
-        tags = {k.lower(): v for k, v in (s.get("tags") or {}).items()}
+    for st in streams:
+        tags = {k.lower(): v for k, v in (st.get("tags") or {}).items()}
         raw = tags.get("language", "")
         res.append({"lang": normalize(raw) or "", "raw": raw, "title": tags.get("title", "")})
     return res
+
+
+def audio_tracks(path):
+    return stream_tracks(path, "a")
+
+
+def subtitle_tracks(path):
+    return stream_tracks(path, "s")

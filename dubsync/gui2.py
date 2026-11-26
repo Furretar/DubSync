@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from .project import media_in, natural_key, Project, DubSource, SUB_MODES
 from .languages import (normalize as lang_code, name as lang_name, first_audio_language,
-                        audio_tracks, TABLE_URL)
+                        audio_tracks, subtitle_tracks, TABLE_URL)
 from .library import ep_label
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,7 +64,7 @@ QTableWidget::item:selected, QListWidget::item:selected {{ background: #5a4a1c; 
 QHeaderView::section {{ background: {SURFACE.name()}; color: {MUTED.name()}; border: none;
     border-bottom: 1px solid {BORDER.name()}; padding: 6px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {BORDER.name()}; border-radius: 4px; }}
-QCheckBox::indicator:checked {{ background: {ACCENT.name()}; border-color: {ACCENT.name()}; }}
+QCheckBox::indicator:checked {{ background: {ACCENT.name()}; border-color: {ACCENT.name()}; image: url({ICONS}/check-x.svg); }}
 QProgressBar {{ background: {SURFACE.name()}; border: none; border-radius: 4px; height: 8px; text-align: center; }}
 QProgressBar::chunk {{ background: {ACCENT.name()}; border-radius: 4px; }}
 QPlainTextEdit {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 8px; }}
@@ -603,16 +603,16 @@ class Bg(QThread):
 
 
 class ProbeWorker(QThread):
-    """Reads the audio tracks of dub files in the background (ffprobe)."""
+    """Reads the audio (or subtitle) tracks of dub files in the background (ffprobe)."""
     probed = Signal(str, list)
 
-    def __init__(self, paths):
+    def __init__(self, paths, fn=audio_tracks):
         super().__init__()
-        self.paths = list(paths)
+        self.paths, self.fn = list(paths), fn
 
     def run(self):
         for p in self.paths:
-            self.probed.emit(p, audio_tracks(p))
+            self.probed.emit(p, self.fn(p))
 
 
 # ---------------------------------------------------------------- main window
@@ -626,6 +626,9 @@ class Main(QMainWindow):
         self.reports = {}
         self.worker = None
         self.track_cache, self.probing, self.probe_workers = {}, set(), []
+        self.sub_cache, self.sub_probing = {}, set()
+        self._sub_timer = QTimer(self); self._sub_timer.setSingleShot(True)
+        self._sub_timer.timeout.connect(lambda: self._fill_sub_embed())
         self.run_dubs = {}
         self.sizes, self.queue_dirty = {}, False
         self.report_cache, self.bg_threads, self.busy, self.gen = {}, [], {}, 0
@@ -733,12 +736,30 @@ class Main(QMainWindow):
         self.sub_mode = QComboBox(); self.sub_mode.addItems([x[1] for x in SUB_MODES])
         self.sub_mode.currentIndexChanged.connect(self._sub_mode)
         self.sub_name = QLineEdit(); self.sub_name.editingFinished.connect(lambda: self._sub_set("sub_name", self.sub_name.text()))
-        self.sub_stream = QSpinBox(); self.sub_stream.setRange(0, 9)
-        self.sub_stream.valueChanged.connect(lambda x: self._sub_set("sub_stream", x))
-        self.whisper = QCheckBox("Check timing with Whisper"); self.whisper.toggled.connect(lambda b: self._sub_set("whisper", b))
+        # embedded: like the dub's audio, by language code or by track number
+        self.sub_sel = QComboBox(); self.sub_sel.addItems(["Language Code", "Subtitle Track"])
+        self.sub_sel.currentIndexChanged.connect(self._sub_select)
+        sub_link = QLabel(f'<a href="{TABLE_URL}" style="color:{ACCENT.name()}">Code</a>')
+        sub_link.setOpenExternalLinks(True); sub_link.setToolTip("ISO 639-3 language codes (opens the table)")
+        self.sub_code = QLineEdit(); self.sub_code.setMaximumWidth(90); self.sub_code.setPlaceholderText("e.g. cmn")
+        self.sub_code.editingFinished.connect(self._sub_code_typed)
+        self.sub_lang_box = LanguageBox(); self.sub_lang_box.setMinimumWidth(320)
+        self.sub_lang_box.picked.connect(self._sub_language)
+        self.sub_lang_group = QWidget(); sg = QHBoxLayout(self.sub_lang_group); sg.setContentsMargins(0, 0, 0, 0)
+        for wdg in (sub_link, self.sub_code, self.sub_lang_box):
+            sg.addWidget(wdg)
+        self.sub_stream = QSpinBox(); self.sub_stream.setRange(1, 32); self.sub_stream.setPrefix("Track ")
+        self.sub_stream.valueChanged.connect(lambda x: (self._sub_set("sub_stream", x - 1), self._fill_sub_embed()))
+        self.sub_emb = QWidget(); eh = QHBoxLayout(self.sub_emb); eh.setContentsMargins(0, 0, 0, 0)
+        self.sub_emb.setObjectName("emb"); self.sub_emb.setStyleSheet("QWidget#emb { background: transparent; }")
+        for wdg in (self.sub_sel, self.sub_lang_group, self.sub_stream):
+            eh.addWidget(wdg)
+        eh.addStretch(1)
+        self.whisper = QCheckBox("Adjust timings using auto-generated subtitles (Whisper)"); self.whisper.toggled.connect(lambda b: self._sub_set("whisper", b))
+        self.sub_emb_label = QLabel("Embedded")
         for r_, (lab, wid) in enumerate((("Source", self.sub_mode), ("Track name", self.sub_name),
-                                         ("Embedded track #", self.sub_stream))):
-            g.addWidget(QLabel(lab), r_, 0); g.addWidget(wid, r_, 1)
+                                         (self.sub_emb_label, self.sub_emb))):
+            g.addWidget(lab if isinstance(lab, QLabel) else QLabel(lab), r_, 0); g.addWidget(wid, r_, 1)
         g.addWidget(self.whisper, 3, 1)
         g.setColumnStretch(1, 1)
         # folder mode: dub files on the left, the subtitle files lined up against them on the right
@@ -766,7 +787,8 @@ class Main(QMainWindow):
         ph.addLayout(lv, 1); ph.addLayout(rv, 1); ph.addLayout(bv)
         on_move(self.sub_right, self._sub_move)
         self.sub_right.itemSelectionChanged.connect(lambda: self.sub_clear.set_selected(bool(self.sub_right.selectedItems())))
-        v.addLayout(top); v.addWidget(card(hint, g)); v.addWidget(self.sub_panel, 1)
+        self.sub_embed = table(["Episode", "Dub file", "Subtitle track used"], stretch=(1, 2))
+        v.addLayout(top); v.addWidget(card(hint, g)); v.addWidget(self.sub_panel, 1); v.addWidget(self.sub_embed, 1)
         v.addStretch(0)      # keeps the settings at the top while the file lists are hidden
         return w
 
@@ -776,12 +798,13 @@ class Main(QMainWindow):
         self.out_bar = FolderBar("Output folder"); self.out_bar.set(self.p.out_folder)
         self.out_bar.changed.connect(lambda t: (setattr(self.p, "out_folder", t), self._save()))
         g = QHBoxLayout()
-        self.wmodel = QComboBox(); self.wmodel.addItems(["small", "medium", "base"]); self.wmodel.setCurrentText(self.p.whisper_model)
+        self.wmodel = QComboBox(); self.wmodel.addItems(["small", "medium"])
+        self.wmodel.setCurrentText(self.p.whisper_model if self.p.whisper_model in ("small", "medium") else "small")
         self.wmodel.currentTextChanged.connect(self._opts)
         self.par = QCheckBox("Parallel processing"); self.par.setChecked(True)
         self.par.setToolTip("Process several episodes at once: as many as the CPU and free memory allow "
                             "(about 3.5 GB per episode). Off = one episode at a time.")
-        g.addWidget(QLabel("Whisper")); g.addWidget(self.wmodel); g.addSpacing(18); g.addWidget(self.par); g.addStretch(1)
+        g.addWidget(QLabel("Whisper Model")); g.addWidget(self.wmodel); g.addSpacing(18); g.addWidget(self.par); g.addStretch(1)
         self.queue = table(["", "Episode", "Progress", "Result", "Time"], stretch=(3,))
         self.queue.setItemDelegateForColumn(2, ProgressDelegate(self.queue))
         self.queue.horizontalHeader().setSectionResizeMode(2, QHeaderView.Interactive); self.queue.setColumnWidth(2, 300)
@@ -926,6 +949,8 @@ class Main(QMainWindow):
         if d is None or not code:
             return
         d.lang = code
+        if not d.sub_lang:
+            d.sub_lang = code              # embedded subtitles: same language unless chosen
         if not d.sub_name.strip():
             d.sub_name = f"{lang_name(code)} (CC)"
         self._save()
@@ -1074,7 +1099,10 @@ class Main(QMainWindow):
         self.sub_mode.setCurrentIndex([m for m, _ in SUB_MODES].index(d.sub_mode))
         self.sub_mode.blockSignals(False)
         self.sub_name.setText(d.sub_name)
-        self.sub_stream.blockSignals(True); self.sub_stream.setValue(d.sub_stream); self.sub_stream.blockSignals(False)
+        self.sub_stream.blockSignals(True); self.sub_stream.setValue(d.sub_stream + 1); self.sub_stream.blockSignals(False)
+        self.sub_sel.blockSignals(True); self.sub_sel.setCurrentIndex(1 if d.sub_select == "track" else 0)
+        self.sub_sel.blockSignals(False)
+        self.sub_code.setText(d.sub_lang); self.sub_lang_box.set_code(d.sub_lang)
         self.whisper.blockSignals(True); self.whisper.setChecked(d.whisper); self.whisper.blockSignals(False)
         self._sub_vis()
 
@@ -1091,9 +1119,78 @@ class Main(QMainWindow):
         self.sub_panel.setVisible(mode == "folder")
         if hasattr(self, "sub_clear"):
             self.sub_clear.setVisible(mode == "folder")
-        self.sub_stream.setEnabled(mode == "embedded")
+        emb = mode == "embedded"
+        self.sub_emb.setVisible(emb); self.sub_emb_label.setVisible(emb); self.sub_embed.setVisible(emb)
+        if emb:
+            sel_track = self.sub_sel.currentIndex() == 1
+            self.sub_lang_group.setVisible(not sel_track); self.sub_stream.setVisible(sel_track)
+            self._fill_sub_embed()
         if mode == "folder":
             self._fill_sub_lists()
+
+    # -------- embedded subtitles: the track each dub file uses
+    def _sub_select(self, i):
+        self._sub_set("sub_select", "track" if i == 1 else "language"); self._sub_vis()
+
+    def _sub_language(self, code):
+        i = self.sub_dub.currentIndex()
+        code = lang_code(code) if code else ""
+        if not (0 <= i < len(self.p.dubs)):
+            return
+        self.p.dubs[i].sub_lang = code; self._save()
+        self.sub_code.setText(code); self.sub_lang_box.set_code(code)
+        self._fill_sub_embed()
+
+    def _sub_code_typed(self):
+        t = self.sub_code.text().strip()
+        if t and not lang_code(t):
+            QMessageBox.warning(self, "DubSync", f"\"{t}\" is not an ISO 639 language code.")
+            i = self.sub_dub.currentIndex()
+            self.sub_code.setText(self.p.dubs[i].sub_lang if 0 <= i < len(self.p.dubs) else "")
+            return
+        self._sub_language(t)
+
+    def _probe_subs(self, paths):
+        todo = [p for p in paths if p not in self.sub_cache and p not in self.sub_probing]
+        if not todo:
+            return
+        self.sub_probing.update(todo)
+        wk = ProbeWorker(todo, subtitle_tracks)
+
+        def got(path, tracks):
+            self.sub_cache[path] = tracks; self.sub_probing.discard(path)
+            if not self._sub_timer.isActive():
+                self._sub_timer.start(250)
+        wk.probed.connect(got)
+        wk.finished.connect(lambda wk=wk: self.probe_workers.remove(wk) if wk in self.probe_workers else None)
+        self.probe_workers.append(wk)
+        wk.start()
+
+    def _fill_sub_embed(self):
+        i = self.sub_dub.currentIndex()
+        if not (0 <= i < len(self.p.dubs)) or self.p.dubs[i].sub_mode != "embedded":
+            return
+        d = self.p.dubs[i]
+        rows = [(r, f) for r in self.rows for f in (r["dubs"].get(d.label) or [])]
+        t = self.sub_embed
+        t.setUpdatesEnabled(False)
+        t.setRowCount(len(rows))
+        self._probe_subs([f for _, f in rows])
+        for k, (r, f) in enumerate(rows):
+            t.setItem(k, 0, cell(Project.episode_of(r["ref"])))
+            t.setItem(k, 1, cell(os.path.basename(f), tip=f))
+            tracks = self.sub_cache.get(f)
+            if tracks is None:
+                t.setItem(k, 2, cell("checking…", MUTED)); continue
+            j, tr = Project.pick_sub(d, tracks)
+            if j is None:
+                why = ("no subtitle tracks" if not tracks else
+                       f"no subtitle track {d.sub_stream + 1}" if d.sub_select == "track" else
+                       "choose a language" if not d.sub_lang else f"no {lang_name(d.sub_lang) or d.sub_lang} subtitles")
+                t.setItem(k, 2, cell(why, BAD)); t.item(k, 1).setForeground(BAD)
+            else:
+                t.setItem(k, 2, cell(self._track_text(j, tr)))
+        t.setUpdatesEnabled(True)
 
     # -------- subtitle files, lined up against the dub files
     def _fill_sub_lists(self):
@@ -1261,9 +1358,13 @@ class Main(QMainWindow):
             return
         self.rows, sizes, reports = res
         self.sizes.update(sizes); self.report_cache.update(reports)
-        self.fill_ref(); self.fill_match(); self.fill_queue()
+        self.fill_ref(); self.fill_match(); self.fill_queue(); self._rows_edited_subs()
         if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
             self._fill_sub_lists()
+
+    def _rows_edited_subs(self):
+        if hasattr(self, "sub_embed"):
+            self._fill_sub_embed()
 
     def _rows_edited(self):
         """self.rows was changed in place (no disk): redraw what shows it."""
@@ -1292,6 +1393,7 @@ class Main(QMainWindow):
             self._show_queue()
         if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
             self._fill_sub_lists()
+        self._rows_edited_subs()
 
     def _show_queue(self):
         if self.queue_dirty:
@@ -1453,15 +1555,21 @@ class Main(QMainWindow):
         work_root = os.path.join(APP_DIR, "work", "projects")
         hardsub_dir = os.path.join(APP_DIR, "work", "hardsub_srt")
         missing = sorted({f for r in self.rows for fs in r["dubs"].values() for f in fs if f not in self.track_cache})
-        if missing:                               # tracks of files not probed yet, then start
+        emb = {d.label for d in self.p.dubs if d.sub_mode == "embedded"}
+        missing_s = sorted({f for r in self.rows for lab, fs in r["dubs"].items() if lab in emb for f in fs
+                            if f not in self.sub_cache})
+        if missing or missing_s:                  # tracks of files not probed yet, then start
             self.run_b.setEnabled(False)
 
             def got(res):
-                self.track_cache.update(res); self.run_b.setEnabled(True)
+                a, s_ = res
+                self.track_cache.update(a); self.sub_cache.update(s_); self.run_b.setEnabled(True)
                 self.start()
-            self.bg("tracks", "Checking audio tracks", lambda: {f: audio_tracks(f) for f in missing}, got)
+            self.bg("tracks", "Checking tracks", lambda: ({f: audio_tracks(f) for f in missing},
+                                                         {f: subtitle_tracks(f) for f in missing_s}), got)
             return
-        jobs = self.p.jobs(self.rows, work_root, hardsub_dir, tracks_of=lambda f: self.track_cache.get(f, []))
+        jobs = self.p.jobs(self.rows, work_root, hardsub_dir, tracks_of=lambda f: self.track_cache.get(f, []),
+                           subs_of=lambda f: self.sub_cache.get(f, []))
         by_out = {j.name: j for j in jobs}
         ticked = [i for i in range(len(self.rows)) if self.queue.item(i, 0).checkState() == Qt.Checked]
         todo = ticked or [i for i in range(len(self.rows)) if i not in self.reports]

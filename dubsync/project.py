@@ -37,7 +37,9 @@ class DubSource:
     pairing: str = "number"          # kept for old project files; pairing is by episode number
     sub_mode: str = "embedded"
     sub_folder: str = ""
-    sub_stream: int = 0
+    sub_stream: int = 0                # embedded subtitle track index (0 = first) for "track"
+    sub_select: str = "language"       # embedded: "language" = first subtitle track in sub_lang; "track"
+    sub_lang: str = ""
     sub_name: str = ""
     whisper: bool = True
     overrides: dict = field(default_factory=dict)   # ref path -> [dub paths] set by hand
@@ -132,6 +134,17 @@ class Project:
         return None, None
 
     @staticmethod
+    def pick_sub(dub, tracks):
+        """(index, track) of the embedded subtitle track used in a file, or (None, None)."""
+        if dub.sub_select == "track":
+            k = dub.sub_stream
+            return (k, tracks[k]) if 0 <= k < len(tracks) else (None, None)
+        for k, t in enumerate(tracks):
+            if dub.sub_lang and t.get("lang") == dub.sub_lang:
+                return k, t
+        return None, None
+
+    @staticmethod
     def dub_order(dub, rows):
         """The dub's files in reference order: the left list of the subtitle tab."""
         out = []
@@ -157,7 +170,18 @@ class Project:
             return os.path.join(hardsub_dir, os.path.splitext(os.path.basename(path))[0] + ".srt")
         return ""
 
-    def jobs(self, rows, work_root, hardsub_dir, tracks_of=None):
+    def sub_paths(self, d, paths, hardsub_dir, sub_map, subs_of=None):
+        if d.sub_mode == "none":
+            return []
+        if d.sub_mode == "embedded" and subs_of is not None:
+            out = []
+            for p in paths:
+                k, _ = self.pick_sub(d, subs_of(p))
+                out.append(f"embedded:{k}" if k is not None else "")
+            return out
+        return [self.sub_spec(d, p, hardsub_dir, sub_map) for p in paths]
+
+    def jobs(self, rows, work_root, hardsub_dir, tracks_of=None, subs_of=None):
         """tracks_of(path) -> the file's audio tracks (languages.audio_tracks): picks each file's
         track by language or number; a dub with no matching track is left out of that episode."""
         from .multi import MultiJob, Dub
@@ -180,7 +204,7 @@ class Project:
                     name = name or t.get("title", "")      # blank: keep the dub track's own name
                 dubs.append(Dub(label=re.sub(r"\W+", "", d.label.lower()) or "dub", paths=paths, name=name,
                                 lang=lang, default=d.default, stream=stream,
-                                sub_paths=[self.sub_spec(d, p, hardsub_dir, maps[d.label]) for p in paths] if d.sub_mode != "none" else [],
+                                sub_paths=self.sub_paths(d, paths, hardsub_dir, maps[d.label], subs_of),
                                 sub_name=d.sub_name))
             if dubs:
                 out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder,
@@ -198,6 +222,8 @@ class Project:
         """Unknown keys (from older or newer versions) are ignored."""
         d = json.load(open(path, encoding="utf-8"))
         dk = set(DubSource.__dataclass_fields__)
+        for x in d.get("dubs", []):
+            x.setdefault("sub_select", "track")     # older projects chose the track by number
         d["dubs"] = [DubSource(**{k: v for k, v in x.items() if k in dk}) for x in d.get("dubs", [])] or [DubSource()]
         return Project(**{k: v for k, v in d.items() if k in Project.__dataclass_fields__})
 
