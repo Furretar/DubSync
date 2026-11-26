@@ -207,7 +207,7 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=N
                 fd = Fingerprint(dub_audio, hop_scale=ratio)
             td, tr = match(fr, fd)
             done += 1
-            frac(0.05 + 0.75 * done / n_try)
+            frac(0.05 + 0.64 * done / n_try)
             if len(td) == 0:
                 continue
             sc = _concentration(td, tr, 1.0)
@@ -223,7 +223,11 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=N
 
     # 2. fine residual slope (drift not covered by the nominal ratios)
     slopes = 1 + np.linspace(-0.004, 0.004, 801)
-    scores = np.array([_concentration(td, tr, s) for s in slopes])
+    scores = np.empty(len(slopes))
+    for k_s, s_ in enumerate(slopes):
+        scores[k_s] = _concentration(td, tr, s_)
+        if k_s % 40 == 0:
+            frac(0.7 + 0.14 * k_s / len(slopes))
     a = slopes[int(np.argmax(scores))]
     fine = a + np.linspace(-1e-5, 1e-5, 41)
     a = fine[int(np.argmax([_concentration(td, tr, s) for s in fine]))]
@@ -234,7 +238,9 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=N
     cand = _candidate_offsets(td, tr, a)
     if len(cand) == 0:
         raise RuntimeError("no consistent offset found")
+    frac(0.87)
     path, win = _viterbi(td, tr, a, cand, fd.n_frames)
+    frac(0.9)
     K = len(cand)
     segs = []  # (w0, w1, k)
     i = 0
@@ -284,6 +290,7 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=N
         else:
             merged.append([w0, w1, bs[k], v])
 
+    frac(0.92)
     # 5. boundaries
     Sd, Sr = fd.S, fr.S
     nd = fd.n_frames
@@ -340,6 +347,7 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=N
         print("ext", [(e[0] * FRAME_S, e[1] * FRAME_S, e[2]) for e in ext])
         print("bounds", [(e[0] * FRAME_S, e[1] * FRAME_S) for e in bounds])
 
+    frac(0.94)
     # 6. sample-accurate offsets per segment via GCC-PHAT on the resampled grid
     if mode == "resample":
         dub_grid = _resample(dub_audio, ratio)
@@ -348,7 +356,8 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=N
     hop = FRAME_S * sr
     final = []
     gcc_info = []
-    for (f0, f1, b, v) in bounds:
+    for k_b, (f0, f1, b, v) in enumerate(bounds):
+        frac(0.94 + 0.06 * k_b / max(1, len(bounds)))
         if f1 - f0 < 10:
             continue
         b_samples = b * hop

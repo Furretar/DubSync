@@ -1674,10 +1674,11 @@ class Main(QMainWindow):
         m = _re.search(r"(\d+)%$", what)
         f = int(m.group(1)) / 100 if m else 0.0
         labels = self.run_dubs.get(i, [])
+        own = f" {round(f * 100)}%"           # the step's own percentage beside the overall one
         if lab == "ref":
-            return round(3 * f), "decoding reference"
+            return round(3 * f), "decoding reference" + own
         if lab == "mux":
-            return 95 + round(5 * f), "writing mkv"
+            return 95 + round(5 * f), "writing mkv" + own
         if lab in labels:
             key = next((k for k in self.DUB_STEPS if what.startswith(k)), None)
             if key:
@@ -1685,7 +1686,7 @@ class Main(QMainWindow):
                 local = base + (self.STEP_END[key] - base) * f
                 n = len(labels); k = labels.index(lab)
                 pct = 3 + round(92 * (k + local / 100) / n)
-                return pct, (f"Track {k + 1}: " if n > 1 else "") + name
+                return pct, (f"Track {k + 1}: " if n > 1 else "") + name + own
         if msg.startswith("extracting subtitles"):
             return 0, "extracting burned-in subtitles"
         return 0, msg[:60]

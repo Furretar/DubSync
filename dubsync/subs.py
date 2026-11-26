@@ -100,7 +100,7 @@ def _norm(s):
             _conv = opencc.OpenCC("t2s")        # opencc-python-reimplemented
         except Exception:
             _conv = opencc.OpenCC("t2s.json")   # official binding (nixpkgs)
-    s = _conv.convert(s)
+    s = _conv.convert(re.sub(r"<[^>]*>|\{[^}]*\}", "", s))    # no markup (<font>, {\pos})
     return "".join(ch for ch in s if ch.isalnum()).lower()     # lower: Latin-script dubs
 
 

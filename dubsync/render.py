@@ -84,12 +84,16 @@ def build_track(dub_path, mapping, ref_path=None, ref_stream=0, gap_fill="ref",
         out[i0:i1] += piece
         cov[i0:i1] = True
     del y
+    frac(0.9)
     if loudness_ref:
         lp, ls = loudness_ref
-        lref = decode(lp, sr=sr, channels=2, stream=ls)
+        lref = decode(lp, sr=sr, channels=2, stream=ls,
+                      progress=(lambda f: frac(0.9 + 0.03 * f)) if fraction else None)
         n = min(len(lref), n_out)
         l_ref = integrated_loudness(lref[:n], sr, cov[:n])
+        frac(0.94)
         l_dub = integrated_loudness(out[:n], sr, cov[:n])
+        frac(0.95)
         del lref
         if np.isfinite(l_ref) and np.isfinite(l_dub):
             gain_db = float(np.clip(l_ref - l_dub, -20, 20))
@@ -102,7 +106,8 @@ def build_track(dub_path, mapping, ref_path=None, ref_stream=0, gap_fill="ref",
     if gap_fill == "ref" and ref_path and not cov.all():
         if progress:
             progress("filling gaps with level/EQ-matched reference audio")
-        ref = decode(ref_path, sr=sr, channels=2, stream=ref_stream)
+        ref = decode(ref_path, sr=sr, channels=2, stream=ref_stream,
+                     progress=(lambda f: frac(0.95 + 0.03 * f)) if fraction else None)
         if len(ref) < n_out:
             ref = np.concatenate([ref, np.zeros((n_out - len(ref), 2), np.float32)])
         fill_stats = fill_gaps(out, cov, ref, sr, nf)

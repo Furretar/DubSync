@@ -58,8 +58,17 @@ def _piece_subs(path, spec, wd, tag):
                                capture_output=True)
             if r.returncode != 0:
                 return []
-        return subs.read_srt(out)
-    return subs.read_srt(spec) if os.path.exists(spec) else []
+        return _plain(subs.read_srt(out))
+    return _plain(subs.read_srt(spec)) if os.path.exists(spec) else []
+
+
+def _plain(cues):
+    """Without font tags: an ASS converted by ffmpeg keeps <font face=.. size="45"> (its 1080p
+    size), which players take as an absolute size; the player's own size is used instead."""
+    import re as _re
+    for c in cues:
+        c.text = _re.sub(r"</?font[^>]*>|</?b>", "", c.text).strip()
+    return cues
 
 
 class _Progress:
@@ -111,8 +120,8 @@ class _Progress:
                 g = 0.95 * (1 - math.exp(-(now - self.t0) / self.expect)) if self.expect else 0.0
                 # between real reports (a stage that cannot report) creep towards a quarter
                 # of what is left, slower and slower, so the bar never stands still
-                cap = self.real + (0.99 - self.real) * 0.25
-                g = max(g, self.real + (cap - self.real) * (1 - math.exp(-(now - self.t_real) / 8)))
+                cap = self.real + (0.99 - self.real) * 0.5
+                g = max(g, self.real + (cap - self.real) * (1 - math.exp(-(now - self.t_real) / 4)))
             self.frac(g, real=False)
 
     def close(self):
@@ -154,8 +163,8 @@ def _process(job, log, P, force):
             mapping = Mapping.from_dict(json.load(open(mp_path, encoding="utf-8")))
         else:
             P.step(d.label, "aligning", expect_s=len(dub) / 8000 * 0.08)
-            mapping = align(ref, dub, fraction=lambda f: P.frac(0.85 * f))
-            mapping = refine.correct(ref, dub, mapping)
+            mapping = align(ref, dub, fraction=lambda f: P.frac(0.8 * f))
+            mapping = refine.correct(ref, dub, mapping, fraction=lambda f: P.frac(0.8 + 0.2 * f))
             P.step(d.label, "repair", expect_s=20)
             # stretches the aligner lost although the dub has them
             mapping = repair.safe_fill(ref, dub, mapping, progress=lambda m: log(d.label, m))

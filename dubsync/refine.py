@@ -56,9 +56,11 @@ def _quality(ref, dub, m, t0, t1, sr=ANALYSIS_SR):
     return good, bad
 
 
-def correct(ref, dub, mapping, min_err=0.030, max_iter=5, progress=None, sr=ANALYSIS_SR):
+def correct(ref, dub, mapping, min_err=0.030, max_iter=5, progress=None, sr=ANALYSIS_SR, fraction=None):
     m = copy.deepcopy(mapping)
     for it in range(max_iter):
+        if fraction:
+            fraction(it / max_iter)
         placed, covered = verify.place(dub, m, len(ref), sr)
         c, lag, sh, ok = verify.local_offsets(ref, placed, covered, search=0.6, sr=sr,
                                               boundaries=verify.boundaries_of(m))
