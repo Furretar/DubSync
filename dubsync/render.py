@@ -358,12 +358,16 @@ def mux(video_path, dub_audio_path, sub_path, out_path, style=None, **legacy):
     os.replace(out_path + ".part", out_path)
 
 
-def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fraction=None):
-    """Video file (all its tracks) + several dub audios + their subs -> MKV.
+def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fraction=None,
+              track_edits=None, to_srt=False, work_dir=None):
+    """Video file (its tracks) + several dub audios + their subs -> MKV.
     audios/subs_: [(path, lang, name, default)]. Order: video, dub audios, the video's audio,
-    dub subs, the video's subs. The video's audio in default_audio_lang becomes default."""
+    dub subs, the video's subs. The video's audio in default_audio_lang becomes default.
+    track_edits: {track id: {"type", "keep", "lang", "name", "default", "forced"}} for the video
+    file's own tracks ("Modify Old Tracks"). to_srt: the video's text subtitles become SRT."""
     info = json.loads(subprocess.run(["mkvmerge", "-J", video_path], check=True, capture_output=True,
                                      text=True, encoding="utf-8").stdout)
+    edits = {int(k): v for k, v in (track_edits or {}).items()}
     yn = lambda b: "yes" if b else "no"
     cmd = ["mkvmerge", "-q", "-o", out_path + ".part"]
     fid = 0
@@ -375,21 +379,59 @@ def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fra
         cmd += ["--language", f"0:{lang}", "--track-name", f"0:{name}", "--default-track-flag", f"0:{yn(default)}",
                 "--sub-charset", "0:UTF-8", path]
         s_ids.append(f"{fid}:0"); fid += 1
-    vids, auds, vsubs, flags, chosen = [], [], [], [], None
+    vids, auds, vsubs, flags, chosen, drop = [], [], [], [], None, {"video": [], "audio": [], "subtitles": []}
+    converted = {}                   # video sub id -> "fid:0" of its SRT copy
     for t in info["tracks"]:
+        e = edits.get(t["id"]) or {}
+        if e and e.get("type") not in (None, t["type"]):
+            e = {}                   # another file whose track numbers differ
+        if e.get("keep") is False:
+            drop[t["type"]].append(t["id"]); continue
+        props = t["properties"]
+        lang = e.get("lang") or props.get("language") or "und"
+        name = e["name"] if e.get("name") is not None else props.get("track_name") or ""
         if t["type"] == "video":
             vids.append(t["id"])
         elif t["type"] == "audio":
             auds.append(t["id"])
-            if chosen is None and (t["properties"].get("language") or "").startswith(default_audio_lang[:2]):
+            if chosen is None and lang.startswith(default_audio_lang[:2]):
                 chosen = t["id"]
         elif t["type"] == "subtitles":
+            if to_srt and work_dir and ("SubStation" in t["codec"] or "WebVTT" in t["codec"] or "Timed Text" in t["codec"]):
+                srt = os.path.join(work_dir, f"ref_sub_{t['id']}.srt")
+                r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", video_path, "-map", f"0:{t['id']}", srt],
+                                   capture_output=True)
+                if r.returncode == 0:
+                    default = e["default"] if e.get("default") is not None else False
+                    cmd += ["--language", f"0:{lang}", "--track-name", f"0:{name}",
+                            "--default-track-flag", f"0:{yn(default)}", "--sub-charset", "0:UTF-8"]
+                    if e.get("forced") is not None:
+                        cmd += ["--forced-display-flag", f"0:{yn(e['forced'])}"]
+                    cmd.append(srt)
+                    converted[t["id"]] = f"{fid}:0"; fid += 1
+                    drop["subtitles"].append(t["id"])
+                    vsubs.append(t["id"])
+                    continue
             vsubs.append(t["id"])
-            flags += ["--default-track-flag", f"{t['id']}:no"]
+            if e.get("default") is None:
+                flags += ["--default-track-flag", f"{t['id']}:no"]
+        if e.get("lang"):
+            flags += ["--language", f"{t['id']}:{e['lang']}"]
+        if e.get("name") is not None:
+            flags += ["--track-name", f"{t['id']}:{e['name']}"]
+        if e.get("default") is not None:
+            flags += ["--default-track-flag", f"{t['id']}:{yn(e['default'])}"]
+        if e.get("forced") is not None:
+            flags += ["--forced-display-flag", f"{t['id']}:{yn(e['forced'])}"]
     for a in auds:
-        flags += ["--default-track-flag", f"{a}:{yn(a == chosen)}"]
+        if (edits.get(a) or {}).get("default") is None:
+            flags += ["--default-track-flag", f"{a}:{yn(a == chosen)}"]
+    for kind, opt in (("video", "--video-tracks"), ("audio", "--audio-tracks"), ("subtitles", "--subtitle-tracks")):
+        if drop[kind]:
+            flags += [opt, "!" + ",".join(map(str, drop[kind]))]
     cmd += flags + [video_path]
-    order = ([f"{fid}:{v}" for v in vids] + a_ids + [f"{fid}:{a}" for a in auds] + s_ids + [f"{fid}:{x}" for x in vsubs])
+    order = ([f"{fid}:{v}" for v in vids] + a_ids + [f"{fid}:{a}" for a in auds] + s_ids +
+             [converted.get(x, f"{fid}:{x}") for x in vsubs])
     cmd += ["--track-order", ",".join(order)]
     # --gui-mode prints "#GUI#progress 37%" lines: the bar follows mkvmerge itself
     cmd = [c for c in cmd if c != "-q"]

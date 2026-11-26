@@ -65,6 +65,8 @@ class Project:
     ref_skip: list = field(default_factory=list)    # reference files removed by hand (Delete key)
     ref_order: list = field(default_factory=list)   # reference files moved by hand (up/down)
     ref_added: list = field(default_factory=list)   # reference files dropped in (after the folder's files)
+    ref_track_edits: dict = field(default_factory=dict)  # "Modify Old Tracks": track id -> changes
+    subs_to_srt: bool = False                       # every text subtitle in the output as SRT
 
     # -------- files
     def ref_files(self):
@@ -209,7 +211,8 @@ class Project:
                                 sub_name=d.sub_name, save_sub=d.sub_separate))
             if dubs:
                 out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder or os.path.dirname(row["ref"]),
-                                    overwrite=not self.out_folder,
+                                    overwrite=not self.out_folder, track_edits=self.ref_track_edits,
+                                    to_srt=self.subs_to_srt,
                                     work_dir=os.path.join(work_root, re.sub(r'[\\/:*?"<>|]', "_", row["out"])),
                                     gap_fill=self.gap_fill, whisper_model=self.whisper_model,
                                     use_whisper=any(d.whisper for d in self.dubs)))

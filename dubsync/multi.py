@@ -42,6 +42,8 @@ class MultiJob:
     whisper_model: str = "small"
     use_whisper: bool = True
     overwrite: bool = False          # replace the reference file with the result (out_dir = its folder)
+    track_edits: dict = field(default_factory=dict)   # the reference's own tracks ("Modify Old Tracks")
+    to_srt: bool = False             # every text subtitle in the output as SRT
 
 
 def _key(*parts):
@@ -202,9 +204,12 @@ def _process(job, log, P, force):
                 docs.append(doc)
             for c in piece:
                 cues.append(subs.Cue(c.start + st, c.end + st, c.text, c.raw))
-        ass = subs.merge_ass_docs(docs)
+        ass = None if job.to_srt else subs.merge_ass_docs(docs)
         if ass:                      # ASS output: only events that came from an ASS file
             cues = [c for c in cues if c.raw is not None]
+        elif docs:                   # ASS written as SRT: its line breaks, not its markup
+            for c in cues:
+                c.raw = None
         if cues:
             mapped = subs.apply_mapping(cues, mapping)
             final = mapped
@@ -256,7 +261,8 @@ def _process(job, log, P, force):
         if job.overwrite:
             # the reference is read while muxing: write beside it, then replace it
             final, out = out, os.path.join(job.out_dir, job.name + ".dubsync-tmp.mkv")
-        render.mux_multi(job.ref, audios, subtracks, out, fraction=P.frac)
+        render.mux_multi(job.ref, audios, subtracks, out, fraction=P.frac, track_edits=job.track_edits,
+                         to_srt=job.to_srt, work_dir=job.work_dir)
         if job.overwrite:
             os.replace(out, final)
             if os.path.abspath(job.ref) != os.path.abspath(final):
