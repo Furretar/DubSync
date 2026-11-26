@@ -1900,7 +1900,7 @@ class Main(QMainWindow):
         from .subqa import short
         qa_bad = [k for k, d in rep.get("dubs", {}).items() if (d.get("qa") or {}).get("verdict") == "check"]
         ok = rep.get("ok") and not qa_bad
-        done = bar_cell(100, "100% · Done ✓" if ok else "100% · Done, check")
+        done = bar_cell(100, "100% · Done" if ok else "100% · Done, check")
         parts, tips = [], []
         for k, d in rep.get("dubs", {}).items():
             v = d.get("verify", {})
@@ -2103,10 +2103,6 @@ class Main(QMainWindow):
         self.reports[i] = rep
         self.report_cache[self.rows[i]["out"]] = rep
         self._show_status(i, rep)
-        chk = self.queue.item(i, 0)                  # done: no longer picked for the next run
-        if chk is not None and chk.checkState() == Qt.Checked:
-            self.queue.blockSignals(True); chk.setCheckState(Qt.Unchecked); self.queue.blockSignals(False)
-            self.queue.viewport().update()
         self.fill_timeline()
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
 
