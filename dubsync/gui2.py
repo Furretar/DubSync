@@ -90,10 +90,8 @@ class FolderBar(QWidget):
         self.edit.editingFinished.connect(lambda: self.changed.emit(self.edit.text().strip()))
         clear = QPushButton("✕"); clear.setObjectName("icon"); clear.setToolTip("Clear")
         clear.clicked.connect(lambda: (self.edit.clear(), self.changed.emit("")))
-        refresh = QPushButton("⟳"); refresh.setObjectName("icon"); refresh.setToolTip("Rescan")
-        refresh.clicked.connect(lambda: self.changed.emit(self.edit.text().strip()))
         browse = QPushButton("Browse…"); browse.clicked.connect(self.browse)
-        for w in (lab, self.edit, clear, refresh, browse):
+        for w in (lab, self.edit, clear, browse):
             h.addWidget(w)
         h.setStretch(1, 1)
 
