@@ -298,7 +298,7 @@ class ClearButton(QPushButton):
     """Red trash: removes everything in the tab. Grey while rows are selected: removes
     only those, and up/down buttons (or Ctrl+Up/Down) move them."""
 
-    def __init__(self, what, move=None):
+    def __init__(self, what, move=None, sort=None):
         super().__init__()
         self.setObjectName("icon"); self.setIconSize(QSize(20, 20)); self.setCursor(Qt.PointingHandCursor)
         self.what = what
@@ -308,6 +308,7 @@ class ClearButton(QPushButton):
                           icon_button("move-up.svg", "Move the selected up (Ctrl+Up)", lambda: move(-1)),
                           icon_button("move-down.svg", "Move the selected down (Ctrl+Down)", lambda: move(1)),
                           icon_button("move-bottom.svg", "Move the selected to the bottom (Ctrl+Shift+Down)", lambda: move(BOTTOM))]
+        self.extra = [icon_button("sort-az.svg", "Sort by name (A-Z, numbers in order)", sort)] if sort else []
         self.set_selected(False)
 
     def set_selected(self, sel):
@@ -319,12 +320,14 @@ class ClearButton(QPushButton):
 
     def setVisible(self, v):
         super().setVisible(v)
+        for b in self.extra:
+            b.setVisible(v)
         for b in self.moves:
             b.setVisible(v and self.selected)
 
     def row(self):
         h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.addStretch(1)
-        for b in self.moves + [self]:
+        for b in self.extra + self.moves + [self]:
             h.addWidget(b)
         return h
 
@@ -616,7 +619,7 @@ class Main(QMainWindow):
         self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
         on_move(self.ref_table, self._ref_move)
         on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
-        self.ref_clear = ClearButton("reference files", move=self._ref_move); self.ref_clear.clicked.connect(self._ref_trash)
+        self.ref_clear = ClearButton("reference files", move=self._ref_move, sort=self._ref_sort); self.ref_clear.clicked.connect(self._ref_trash)
         self.ref_table.itemSelectionChanged.connect(lambda: self.ref_clear.set_selected(bool(self.ref_table.selectedItems())))
         v.addWidget(card(self.ref_bar, self.ref_clear.row(), hint)); v.addWidget(self.ref_table, 1)
         return w
@@ -638,7 +641,7 @@ class Main(QMainWindow):
         self.track_name = QLineEdit()
         self.track_name.setPlaceholderText("Enter a track name")
         self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
-        self.dub_clear = ClearButton("dub files", move=self._dub_move); self.dub_clear.clicked.connect(self._dub_trash)
+        self.dub_clear = ClearButton("dub files", move=self._dub_move, sort=self._dub_sort); self.dub_clear.clicked.connect(self._dub_trash)
         name_row = QHBoxLayout(); nl = QLabel("Track name"); nl.setMinimumWidth(150)
         name_row.addWidget(nl); name_row.addWidget(self.track_name, 1)
         code_link = QLabel(f'<a href="{TABLE_URL}" style="color:{ACCENT.name()}">Code</a>')
@@ -709,7 +712,7 @@ class Main(QMainWindow):
             b_ = QPushButton(text); b_.clicked.connect(fn); bv.addWidget(b_)
         bv.addStretch(1)
         ph.addLayout(lv, 1); ph.addLayout(rv, 1); ph.addLayout(bv)
-        self.sub_clear = ClearButton("subtitle files", move=self._sub_move); self.sub_clear.clicked.connect(self._sub_trash)
+        self.sub_clear = ClearButton("subtitle files", move=self._sub_move, sort=self._sub_sort); self.sub_clear.clicked.connect(self._sub_trash)
         on_move(self.sub_right, self._sub_move)
         self.sub_right.itemSelectionChanged.connect(lambda: self.sub_clear.set_selected(bool(self.sub_right.selectedItems())))
         v.addLayout(top); v.addWidget(card(hint, g, self.sub_clear.row())); v.addWidget(self.sub_panel, 1)
@@ -1077,6 +1080,31 @@ class Main(QMainWindow):
                 r["dubs"][d.label] = files
         self._save(); self.fill_match(); self._after_rows_changed()
         select_rows(self.match, rows)
+
+    def _ref_sort(self):
+        if self._busy():
+            return
+        self.rows.sort(key=lambda r: natural_key(r["ref"]))
+        self.p.ref_order = [r["ref"] for r in self.rows]
+        self._save(); self.fill_ref(); self.fill_match(); self._after_rows_changed()
+
+    def _dub_sort(self):
+        """The dub files sorted by name, in the episodes that have one (empty ones stay empty)."""
+        d = self.cur_dub()
+        if d is None or self._busy():
+            return
+        slots = [i for i, r in enumerate(self.rows) if r["dubs"].get(d.label)]
+        files = sorted((self.rows[i]["dubs"][d.label] for i in slots), key=lambda fs: natural_key(fs[0]))
+        for i, fs in zip(slots, files):
+            r = self.rows[i]
+            if r["dubs"][d.label] != fs:
+                d.overrides[r["ref"]] = fs
+                r["dubs"][d.label] = fs
+        self._save(); self.fill_match(); self._after_rows_changed()
+
+    def _sub_sort(self):
+        self.sub_right.set_paths(sorted(self.sub_right.paths(), key=natural_key))
+        self._sub_files_changed()
 
     def _sub_remove(self):
         for it in self.sub_right.selectedItems():
