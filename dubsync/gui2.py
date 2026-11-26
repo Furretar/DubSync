@@ -508,8 +508,45 @@ class ProgressDelegate(QStyledItemDelegate):
 SPANS = Qt.UserRole + 2      # item data: [(start, end)] fractions of the episode with dub audio
 
 
+SEGINFO = Qt.UserRole + 3    # [(a, b, ref start s, ref end s, offset ms)] per dub segment
+
+
+def _hms(t):
+    t = max(0.0, t)
+    h, rem = divmod(t, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{int(h)}:{int(m):02d}:{sec:06.3f}" if h else f"{int(m)}:{sec:06.3f}"
+
+
 class TimelineDelegate(QStyledItemDelegate):
-    """A black bar the length of the episode, yellow where the dub's audio is used."""
+    """A black bar the length of the episode, yellow where the dub's audio is used. Hovering
+    a section shows where it starts and ends and how far the dub was moved there."""
+
+    def helpEvent(self, ev, view, opt, idx):
+        from PySide6.QtWidgets import QToolTip
+        if ev.type() != QEvent.ToolTip:
+            return super().helpEvent(ev, view, opt, idx)
+        r = QRectF(opt.rect.adjusted(4, 5, -4, -5))
+        f = (ev.pos().x() - r.left()) / max(1.0, r.width())
+        segs = sorted(idx.data(SEGINFO) or [])
+        text = idx.data(Qt.UserRole + 4) or ""
+        for k, (a, b, t0, t1, off) in enumerate(segs):
+            if a <= f <= b:
+                moved = ""
+                if k:
+                    moved = f"\nchange from the previous section: {off - segs[k - 1][4]:+,.0f} ms"
+                text = (f"Section {k + 1} of {len(segs)}\nstart {_hms(t0)}   end {_hms(t1)}\n"
+                        f"dub moved {off:+,.0f} ms" + moved)
+                break
+        else:
+            if segs and 0 <= f <= 1:
+                prev = [s_ for s_ in segs if s_[1] < f]
+                nxt = [s_ for s_ in segs if s_[0] > f]
+                t0 = prev[-1][3] if prev else 0.0
+                t1 = nxt[0][2] if nxt else (idx.data(Qt.UserRole + 5) or 0.0)
+                text = f"no dub audio\n{_hms(t0)} – {_hms(t1)}" if nxt or prev else text
+        QToolTip.showText(ev.globalPos(), text, view)
+        return True
 
     def paint(self, p, opt, idx):
         r = QRectF(opt.rect.adjusted(4, 5, -4, -5))
@@ -1931,14 +1968,16 @@ class Main(QMainWindow):
             m = ((rep.get("dubs") or {}).get(key) or {}).get("mapping") or {}
             dur = m.get("ref_duration") or 0
             spans = []
+            info = []
             if dur > 0:
                 for sg in m.get("segments", []):
                     a, b = max(0.0, sg["ref_start"]) / dur, min(dur, sg["ref_end"]) / dur
                     if b > a:
                         spans.append((a, b))
-            it = QTableWidgetItem(""); it.setData(SPANS, spans)
+                        info.append((a, b, max(0.0, sg["ref_start"]), min(dur, sg["ref_end"]), sg["offset"] * 1000))
+            it = QTableWidgetItem(""); it.setData(SPANS, spans); it.setData(SEGINFO, info); it.setData(Qt.UserRole + 5, dur)
             covered = sum(b - a for a, b in spans)
-            it.setToolTip(f"{covered:.0%} of the episode has dub audio" if dur else "not synced yet")
+            it.setData(Qt.UserRole + 4, f"{covered:.0%} of the episode has dub audio" if dur else "not synced yet")
             t.setItem(i, 1, it)
         t.setUpdatesEnabled(True)
 
