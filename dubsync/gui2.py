@@ -427,6 +427,22 @@ class ProgressDelegate(QStyledItemDelegate):
         p.restore()
 
 
+SPANS = Qt.UserRole + 2      # item data: [(start, end)] fractions of the episode with dub audio
+
+
+class TimelineDelegate(QStyledItemDelegate):
+    """A black bar the length of the episode, yellow where the dub's audio is used."""
+
+    def paint(self, p, opt, idx):
+        r = opt.rect.adjusted(4, 5, -4, -5)
+        p.save()
+        p.fillRect(r, QColor("#000000"))
+        for a, b in idx.data(SPANS) or []:
+            x0 = r.left() + round(a * r.width()); x1 = r.left() + round(b * r.width())
+            p.fillRect(QRect(x0, r.top(), max(1, x1 - x0), r.height()), ACCENT)
+        p.restore()
+
+
 def bar_cell(pct, text, color=None):
     it = cell(text, color); it.setData(PCT, pct)
     return it
@@ -625,7 +641,11 @@ class ProbeWorker(QThread):
 
     def run(self):
         for p in self.paths:
-            self.probed.emit(p, self.fn(p))
+            res = self.fn(p)
+            try:
+                self.probed.emit(p, res)
+            except (RuntimeError, TypeError):      # the window closed meanwhile
+                return
 
 
 # ---------------------------------------------------------------- main window
@@ -819,10 +839,8 @@ class Main(QMainWindow):
         self.par.setToolTip("Process several episodes at once: as many as the CPU and free memory allow "
                             "(about 3.5 GB per episode). Off = one episode at a time.")
         g.addWidget(QLabel("Whisper Model")); g.addWidget(self.wmodel); g.addSpacing(18); g.addWidget(self.par); g.addStretch(1)
-        self.queue = table(["", "Episode", "Progress", "Result", "Time"], stretch=(3,))
+        self.queue = table(["", "Episode", "Progress", "Time"], stretch=(2,))
         self.queue.setItemDelegateForColumn(2, ProgressDelegate(self.queue))
-        self.queue.horizontalHeader().setSectionResizeMode(2, QHeaderView.Interactive); self.queue.setColumnWidth(2, 300)
-        self.queue.itemSelectionChanged.connect(self.show_detail)
         on_delete(self.queue, lambda: self._remove_refs(self._sel_rows(self.queue)))
         act = QHBoxLayout()
         self.run_b = QPushButton("Run All"); self.run_b.setObjectName("primary"); self.run_b.setMinimumWidth(120)
@@ -830,17 +848,23 @@ class Main(QMainWindow):
                               "episodes (again, if already done).")
         self.queue.itemSelectionChanged.connect(self._run_label)
         self.queue.itemChanged.connect(lambda it: self._run_label() if it.column() == 0 else None)
+        # a tick on one of several selected rows ticks (or clears) all of them, keeping the selection
+        self.queue.viewport().installEventFilter(self)
         self.run_b.clicked.connect(self.run_clicked)
         self.status = QLabel(""); self.status.setObjectName("muted")
         act.addWidget(self.status, 1); act.addWidget(self.run_b)
-        self.detail_pick = QComboBox(); self.detail_pick.currentIndexChanged.connect(self.show_detail)
-        self.detail = DetailView()
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumBlockCount(5000)
+        # Timeline: per episode, where the chosen dub track's audio is used (yellow) on the
+        # reference timeline; black = no dub there (not synced, or cut)
         dt = QTabWidget(); dtw = QWidget(); dv = QVBoxLayout(dtw); dv.setContentsMargins(0, 8, 0, 0)
-        dh = QHBoxLayout(); dh.addWidget(QLabel("Dub")); dh.addWidget(self.detail_pick); dh.addStretch(1)
-        dv.addLayout(dh); dv.addWidget(self.detail, 1)
-        self.check_text = QPlainTextEdit(); self.check_text.setReadOnly(True)
-        dt.addTab(dtw, "Accuracy"); dt.addTab(self.check_text, "Check"); dt.addTab(self.log, "Log")
+        self.tl_pick = QComboBox(); self.tl_pick.setMinimumWidth(200)
+        self.tl_pick.currentIndexChanged.connect(lambda _: self.fill_timeline())
+        dh = QHBoxLayout(); dh.addWidget(self.tl_pick); dh.addStretch(1)
+        self.timeline = table(["Episode", "Dub audio on the reference timeline"], stretch=(1,))
+        self.timeline.setItemDelegateForColumn(1, TimelineDelegate(self.timeline))
+        self.timeline.setSelectionMode(QAbstractItemView.NoSelection)
+        dv.addLayout(dh); dv.addWidget(self.timeline, 1)
+        dt.addTab(dtw, "Timeline"); dt.addTab(self.log, "Log")
         split = QSplitter(Qt.Vertical)
         top = QWidget(); tv = QVBoxLayout(top); tv.setContentsMargins(0, 0, 0, 0)
         tv.addWidget(card(self.out_bar, g)); tv.addWidget(self.queue, 1); tv.addLayout(act)
@@ -1513,6 +1537,7 @@ class Main(QMainWindow):
         return sorted({i.row() for i in t.selectedItems()})
 
     def fill_queue(self):
+        self.fill_timeline()
         self.reports = {}
         self.queue.setRowCount(len(self.rows))
         for i, r in enumerate(self.rows):
@@ -1526,7 +1551,6 @@ class Main(QMainWindow):
                 self._show_status(i, rep)
             else:
                 self.queue.setItem(i, 2, cell("ready" if have else "no dub", MUTED))
-                self.queue.setItem(i, 3, cell(f"{have} of {len(r['dubs'])} dubs paired", MUTED))
 
     @staticmethod
     def _report_for(r):
@@ -1544,7 +1568,7 @@ class Main(QMainWindow):
         from .subqa import short
         qa_bad = [k for k, d in rep.get("dubs", {}).items() if (d.get("qa") or {}).get("verdict") == "check"]
         ok = rep.get("ok") and not qa_bad
-        self.queue.setItem(i, 2, bar_cell(100, "100% · Done ✓" if ok else "100% · Done, check"))
+        done = bar_cell(100, "100% · Done ✓" if ok else "100% · Done, check")
         parts, tips = [], []
         for k, d in rep.get("dubs", {}).items():
             v = d.get("verify", {})
@@ -1556,26 +1580,59 @@ class Main(QMainWindow):
                 s += f", {q['hole_s']:.0f} s no dub"
             parts.append(s)
             tips.append(f"{k}: {short(q)}")
-        self.queue.setItem(i, 3, cell(" · ".join(parts), BAD if qa_bad else None, "\n".join(tips)))
-        self.queue.setItem(i, 4, cell(mmss(rep.get("seconds", 0))))
+        done.setToolTip("\n".join(parts + [""] + tips))
+        self.queue.setItem(i, 2, done)
+        self.queue.setItem(i, 3, cell(mmss(rep.get("seconds", 0))))
 
-    def show_detail(self):
-        rows = self._sel_rows(self.queue)
-        if not rows or rows[0] not in self.reports:
-            self.detail.show_report(None); return
-        rep = self.reports[rows[0]]
-        labels = list(rep.get("dubs", {}))
-        if [self.detail_pick.itemText(k) for k in range(self.detail_pick.count())] != labels:
-            self.detail_pick.blockSignals(True); self.detail_pick.clear(); self.detail_pick.addItems(labels)
-            self.detail_pick.blockSignals(False)
-        lab = self.detail_pick.currentText() or (labels[0] if labels else "")
-        d = rep.get("dubs", {}).get(lab)
-        if d:
-            curve = d.get("verify", {}).get("curve")
-            self.detail.show_report({**d, "curve": curve or []})
-        self.check_text.setPlainText(check_text(rep))
+    def fill_timeline(self):
+        import re as _re
+        n = len(self.p.dubs)
+        if self.tl_pick.count() != n:
+            cur = max(0, self.tl_pick.currentIndex())
+            self.tl_pick.blockSignals(True); self.tl_pick.clear()
+            self.tl_pick.addItems([f"Track {k + 1}" for k in range(n)])
+            self.tl_pick.setCurrentIndex(min(cur, n - 1)); self.tl_pick.blockSignals(False)
+        k = self.tl_pick.currentIndex()
+        if not (0 <= k < n):
+            return
+        key = _re.sub(r"\W+", "", self.p.dubs[k].label.lower()) or "dub"
+        t = self.timeline
+        t.setUpdatesEnabled(False)
+        t.setRowCount(len(self.rows))
+        for i, r in enumerate(self.rows):
+            t.setItem(i, 0, cell(r["out"]))
+            rep = self.report_cache.get(r["out"]) or {}
+            m = ((rep.get("dubs") or {}).get(key) or {}).get("mapping") or {}
+            dur = m.get("ref_duration") or 0
+            spans = []
+            if dur > 0:
+                for sg in m.get("segments", []):
+                    a, b = max(0.0, sg["ref_start"]) / dur, min(dur, sg["ref_end"]) / dur
+                    if b > a:
+                        spans.append((a, b))
+            it = QTableWidgetItem(""); it.setData(SPANS, spans)
+            covered = sum(b - a for a, b in spans)
+            it.setToolTip(f"{covered:.0%} of the episode has dub audio" if dur else "not synced yet")
+            t.setItem(i, 1, it)
+        t.setUpdatesEnabled(True)
 
     # ---------------- run
+    def eventFilter(self, obj, ev):
+        if obj is self.queue.viewport() and ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+            idx = self.queue.indexAt(ev.position().toPoint())
+            sel = self._sel_rows(self.queue)
+            if idx.isValid() and idx.column() == 0 and idx.row() in sel and len(sel) > 1:
+                it = self.queue.item(idx.row(), 0)
+                state = Qt.Unchecked if it.checkState() == Qt.Checked else Qt.Checked
+                self.queue.blockSignals(True)
+                for r in sel:
+                    if self.queue.item(r, 0) is not None:
+                        self.queue.item(r, 0).setCheckState(state)
+                self.queue.blockSignals(False)
+                self.queue.viewport().update(); self._run_label()
+                return True
+        return super().eventFilter(obj, ev)
+
     def _picked_rows(self):
         """Selected or ticked episodes in the queue."""
         ticked = {i for i in range(self.queue.rowCount())
@@ -1696,6 +1753,7 @@ class Main(QMainWindow):
         self.reports[i] = rep
         self.report_cache[self.rows[i]["out"]] = rep
         self._show_status(i, rep)
+        self.fill_timeline()
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
 
     def on_failed(self, i, err):
