@@ -269,6 +269,26 @@ def table(headers, stretch=()):
     return t
 
 
+class ClearButton(QPushButton):
+    """Red trash: removes everything in the tab. Grey while rows are selected: removes
+    only those."""
+
+    def __init__(self, what):
+        super().__init__()
+        self.setObjectName("icon"); self.setIconSize(QSize(20, 20)); self.setCursor(Qt.PointingHandCursor)
+        self.what = what
+        self.set_selected(False)
+
+    def set_selected(self, sel):
+        self.selected = sel
+        self.setIcon(QIcon(os.path.join(ICONS, "trash-gray.svg" if sel else "trash-red.svg")))
+        self.setToolTip(f"Remove the selected {self.what}" if sel else f"Remove all {self.what}")
+
+    def row(self):
+        h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.addStretch(1); h.addWidget(self)
+        return h
+
+
 def on_delete(widget, fn):
     """Delete or Backspace while the widget has focus calls fn (removes the selected rows)."""
     for key in (Qt.Key_Delete, Qt.Key_Backspace):
@@ -536,7 +556,9 @@ class Main(QMainWindow):
                       "timeline. Output files are named after these files."); hint.setObjectName("muted"); hint.setWordWrap(True)
         self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
         on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
-        v.addWidget(card(self.ref_bar, hint)); v.addWidget(self.ref_table, 1)
+        self.ref_clear = ClearButton("reference files"); self.ref_clear.clicked.connect(self._ref_trash)
+        self.ref_table.itemSelectionChanged.connect(lambda: self.ref_clear.set_selected(bool(self.ref_table.selectedItems())))
+        v.addWidget(card(self.ref_bar, self.ref_clear.row(), hint)); v.addWidget(self.ref_table, 1)
         return w
 
     # ---------------- Dubs
@@ -556,6 +578,7 @@ class Main(QMainWindow):
         self.track_name = QLineEdit()
         self.track_name.setPlaceholderText("Enter a track name (blank = the name of the dub's audio track)")
         self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
+        self.dub_clear = ClearButton("dub files"); self.dub_clear.clicked.connect(self._dub_trash)
         name_row = QHBoxLayout(); nl = QLabel("Track name"); nl.setMinimumWidth(150)
         name_row.addWidget(nl); name_row.addWidget(self.track_name, 1)
         code_link = QLabel(f'<a href="{TABLE_URL}" style="color:{ACCENT.name()}">Code</a>')
@@ -581,7 +604,8 @@ class Main(QMainWindow):
                            "file's first audio track. Files without a matching audio track are shown in red.")
         drop_hint.setObjectName("muted"); drop_hint.setWordWrap(True)
         on_delete(self.match, self._remove_dub_files)
-        v.addLayout(top); v.addWidget(card(self.dub_bar, name_row, lrow, drop_hint)); v.addWidget(self.match, 1)
+        self.match.itemSelectionChanged.connect(lambda: self.dub_clear.set_selected(bool(self.match.selectedItems())))
+        v.addLayout(top); v.addWidget(card(self.dub_bar, self.dub_clear.row(), name_row, lrow, drop_hint)); v.addWidget(self.match, 1)
         return w
 
     # ---------------- Subtitles
@@ -624,7 +648,9 @@ class Main(QMainWindow):
             b_ = QPushButton(text); b_.clicked.connect(fn); bv.addWidget(b_)
         bv.addStretch(1)
         ph.addLayout(lv, 1); ph.addLayout(rv, 1); ph.addLayout(bv)
-        v.addLayout(top); v.addWidget(card(hint, g)); v.addWidget(self.sub_panel, 1)
+        self.sub_clear = ClearButton("subtitle files"); self.sub_clear.clicked.connect(self._sub_trash)
+        self.sub_right.itemSelectionChanged.connect(lambda: self.sub_clear.set_selected(bool(self.sub_right.selectedItems())))
+        v.addLayout(top); v.addWidget(card(hint, g, self.sub_clear.row())); v.addWidget(self.sub_panel, 1)
         v.addStretch(0)      # keeps the settings at the top while the file lists are hidden
         return w
 
@@ -909,6 +935,8 @@ class Main(QMainWindow):
     def _sub_vis(self):
         mode = SUB_MODES[self.sub_mode.currentIndex()][0]
         self.sub_panel.setVisible(mode == "folder")
+        if hasattr(self, "sub_clear"):
+            self.sub_clear.setVisible(mode == "folder")
         self.sub_stream.setEnabled(mode == "embedded")
         if mode == "folder":
             self._fill_sub_lists()
@@ -955,6 +983,29 @@ class Main(QMainWindow):
         for it in self.sub_right.selectedItems():
             self.sub_right.takeItem(self.sub_right.row(it))
         self._sub_files_changed()
+
+    def _ref_trash(self):
+        rows = self._sel_rows(self.ref_table)
+        if rows:
+            return self._remove_refs(rows)
+        if self._busy():
+            return
+        self.ref_bar.set(""); self.p.ref_folder = ""; self.p.ref_skip = []
+        self.refresh_all()
+
+    def _dub_trash(self):
+        if self.match.selectedItems():
+            return self._remove_dub_files()
+        if self._busy():
+            return
+        self.dub_bar.set(""); self._dub_set("folder", "", rescan=True)
+
+    def _sub_trash(self):
+        if self.sub_right.selectedItems():
+            self._sub_remove()
+        else:
+            self._sub_clear()
+        self.sub_clear.set_selected(False)
 
     def _sub_clear(self):
         self.sub_right.clear(); self._sub_files_changed()
