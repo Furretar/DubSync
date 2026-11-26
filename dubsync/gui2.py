@@ -2103,6 +2103,10 @@ class Main(QMainWindow):
         self.reports[i] = rep
         self.report_cache[self.rows[i]["out"]] = rep
         self._show_status(i, rep)
+        chk = self.queue.item(i, 0)                  # done: no longer picked for the next run
+        if chk is not None and chk.checkState() == Qt.Checked:
+            self.queue.blockSignals(True); chk.setCheckState(Qt.Unchecked); self.queue.blockSignals(False)
+            self.queue.viewport().update()
         self.fill_timeline()
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
 

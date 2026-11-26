@@ -184,6 +184,7 @@ def _process(job, log, P, force):
             P.step(d.label, "aligning", expect_s=len(dub) / 8000 * 0.08)
             mapping = align(ref, dub, fraction=lambda f: P.frac(0.8 * f))
             mapping = refine.correct(ref, dub, mapping, fraction=lambda f: P.frac(0.8 + 0.2 * f))
+            mapping = refine.prefer_continuity(ref, dub, mapping, progress=lambda m: log(d.label, m))
             P.step(d.label, "repair", expect_s=20)
             # stretches the aligner lost although the dub has them
             mapping = repair.safe_fill(ref, dub, mapping, progress=lambda m: log(d.label, m))

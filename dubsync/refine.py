@@ -182,3 +182,42 @@ def reassign(ref, dub, m, progress=None, sr=ANALYSIS_SR, reach=120.0):
                          f"{best.segments[k].offset:.4f} (was {seg.offset:.4f}) good/bad {base}->{best_q}")
             m = best
     return _merge_equal(m)
+
+
+def prefer_continuity(ref, dub, m, progress=None, sr=ANALYSIS_SR, max_len=90.0, near=1.0, keep=0.85):
+    """Repeated audio (an opening replayed under the sponsor card, a recap) matches in two
+    places of the dub. A short segment whose offset jumps away from both neighbours, while
+    those two agree, takes the neighbours' offset when that fits nearly as well: the first,
+    continuous use of the audio, not its later repeat (which leaves a hole behind it)."""
+    m = copy.deepcopy(m)
+    segs = sorted(m.segments, key=lambda x: x.ref_start)
+    m.segments = segs
+    changed = False
+    for k in range(1, len(segs) - 1):
+        p_, s_, n_ = segs[k - 1], segs[k], segs[k + 1]
+        if s_.ref_end - s_.ref_start > max_len or abs(p_.offset - n_.offset) > near:
+            continue
+        if min(abs(s_.offset - p_.offset), abs(s_.offset - n_.offset)) <= near:
+            continue
+        base = _quality(ref, dub, m, s_.ref_start, s_.ref_end, sr)
+        best = None
+        for off in (p_.offset, n_.offset):
+            trial = copy.deepcopy(m)
+            t = trial.segments[k]
+            t.offset = off
+            t.dub_start = (t.ref_start - off) / trial.speed
+            t.dub_end = (t.ref_end - off) / trial.speed
+            if t.dub_start < 0 or t.dub_end > len(dub) / sr:
+                continue
+            q = _quality(ref, dub, trial, s_.ref_start, s_.ref_end, sr)
+            if q[0] >= keep * base[0] and q[1] <= base[1] + 1 and (best is None or q[0] > best[1][0]):
+                best = (trial, q)
+        if best is not None:
+            if progress:
+                progress(f"refine: {s_.ref_start:.1f}-{s_.ref_end:.1f}s keeps the neighbours' offset "
+                         f"{best[0].segments[k].offset:.3f} (was {s_.offset:.3f}, repeated audio) "
+                         f"good/bad {base}->{best[1]}")
+            m = best[0]
+            segs = m.segments
+            changed = True
+    return _merge_equal(m) if changed else m
