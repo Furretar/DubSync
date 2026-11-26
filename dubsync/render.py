@@ -400,5 +400,6 @@ def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fra
         elif line.strip():
             msgs.append(line.strip())
     if p.wait() not in (0, 1):
-        raise RuntimeError("mkvmerge failed: " + "\n".join(msgs[-20:]))
+        errs = [re.sub(r"^#GUI#(error|warning) ", "", x) for x in msgs if x.startswith(("#GUI#error", "#GUI#warning"))]
+        raise RuntimeError("mkvmerge failed: Error: " + "\n".join(errs or msgs[-5:]))
     os.replace(out_path + ".part", out_path)
