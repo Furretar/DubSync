@@ -319,6 +319,7 @@ def table(headers, stretch=()):
     def user_sized(*_):
         if not getattr(t, "_adjusting", False) and QApplication.mouseButtons() & Qt.LeftButton:
             t._user_sized = True
+            hh.setStretchLastSection(True)       # no empty space after the columns either way
     t._user_sized = False
     hh.sectionResized.connect(user_sized)
     t.model().rowsInserted.connect(lambda *a: QTimer.singleShot(0, lambda: (fit(), fill_width())))
