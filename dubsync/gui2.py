@@ -655,6 +655,14 @@ class ProbeWorker(QThread):
                 return
 
 
+class NoFocusDelegate(QStyledItemDelegate):
+    """No frame around the clicked cell: the whole row is the selection."""
+
+    def paint(self, p, opt, idx):
+        opt.state &= ~QStyle.State_HasFocus
+        super().paint(p, opt, idx)
+
+
 class MultiCheck(QObject):
     """Clicking a checkbox in one of several selected rows sets that column's box in all of
     them (the selection stays), as in the Sync & Mux list."""
@@ -700,25 +708,25 @@ class TracksDialog(QDialog):
         cols = (["Keep"] if mode == "ref" else ["Use"]) + ["#", "Type", "Codec", "Language", "Name"] + \
             (["Default", "Forced"] if mode == "ref" else [])
         t = self.t = table(cols, stretch=(5,))
-        t.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed |
-                          QAbstractItemView.SelectedClicked)
+        t.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
+        t.setItemDelegate(NoFocusDelegate(t))         # whole rows, no cell frame
         t.setRowCount(len(tracks))
         for i, tr in enumerate(tracks):
             e = edits.get(str(tr["id"])) or {}
             pr = tr["properties"]
-            chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             on = e.get("keep", True) if mode == "ref" else (use or {}).get(tr["type"]) == tr["id"]
             chk.setCheckState(Qt.Checked if on else Qt.Unchecked)
             if mode == "dub" and tr["type"] == "video":
-                chk.setFlags(Qt.NoItemFlags)
+                chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             t.setItem(i, 0, chk)
             for c, txt in ((1, str(tr["id"])), (2, tr["type"]), (3, tr["codec"])):
-                it = QTableWidgetItem(txt); it.setFlags(Qt.ItemIsEnabled); t.setItem(i, c, it)
+                it = QTableWidgetItem(txt); it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable); t.setItem(i, c, it)
             t.setItem(i, 4, QTableWidgetItem(e.get("lang") or pr.get("language") or "und"))
             t.setItem(i, 5, QTableWidgetItem(e["name"] if e.get("name") is not None else pr.get("track_name") or ""))
             if mode == "ref":
                 for c, key, orig in ((6, "default", pr.get("default_track")), (7, "forced", pr.get("forced_track"))):
-                    it = QTableWidgetItem(); it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+                    it = QTableWidgetItem(); it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     val = e.get(key) if e.get(key) is not None else bool(orig)
                     it.setCheckState(Qt.Checked if val else Qt.Unchecked); t.setItem(i, c, it)
         if mode == "dub":                    # one audio and one subtitle track at most
@@ -1696,7 +1704,7 @@ class Main(QMainWindow):
         self.reports = {}
         self.queue.setRowCount(len(self.rows))
         for i, r in enumerate(self.rows):
-            chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled); chk.setCheckState(Qt.Unchecked)
+            chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable); chk.setCheckState(Qt.Unchecked)
             self.queue.setItem(i, 0, chk)
             self.queue.setItem(i, 1, cell(r["out"]))
             have = sum(1 for v in r["dubs"].values() if v)
