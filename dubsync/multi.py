@@ -27,6 +27,7 @@ class Dub:
     stream: int = 0                  # audio stream inside each dub file
     sub_paths: list = field(default_factory=list)   # per dub file: .srt path, "embedded:N", or ""
     sub_name: str = "Taiwan CHT (CC)"
+    save_sub: bool = True            # also keep the subtitle file beside the output video
 
 
 @dataclass
@@ -47,28 +48,36 @@ def _key(*parts):
     return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:10]
 
 
+def _sub_codec(path, k):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", f"s:{k}", "-show_entries", "stream=codec_name",
+                        "-of", "csv=p=0", path], capture_output=True, text=True)
+    return (r.stdout or "").strip().lower()
+
+
+def _read_sub(path):
+    """(cues, ass_doc or None): an ASS/SSA file keeps its format, anything else is SRT."""
+    if path.lower().endswith((".ass", ".ssa")):
+        return subs.read_ass(path)
+    return subs.read_srt(path), None
+
+
 def _piece_subs(path, spec, wd, tag):
-    """SRT cues for one dub file (embedded track or sidecar)."""
+    """(cues, ass_doc) for one dub file (embedded track or sidecar), in the file's own format:
+    an embedded ASS track is copied out as ASS, not converted."""
     if not spec:
-        return []
+        return [], None
     if spec.startswith("embedded:"):
-        out = os.path.join(wd, f"{tag}.embedded.srt")
+        k = int(spec.split(":")[1])
+        ext = ".ass" if _sub_codec(path, k) in ("ass", "ssa") else ".srt"
+        out = os.path.join(wd, f"{tag}.embedded{ext}")
         if not os.path.exists(out):
-            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-map", f"0:s:{int(spec.split(':')[1])}", out],
-                               capture_output=True)
+            cmd = ["ffmpeg", "-v", "error", "-y", "-i", path, "-map", f"0:s:{k}"]
+            cmd += ["-c:s", "copy"] if ext == ".ass" else []
+            r = subprocess.run(cmd + [out], capture_output=True)
             if r.returncode != 0:
-                return []
-        return _plain(subs.read_srt(out))
-    return _plain(subs.read_srt(spec)) if os.path.exists(spec) else []
-
-
-def _plain(cues):
-    """Without font tags: an ASS converted by ffmpeg keeps <font face=.. size="45"> (its 1080p
-    size), which players take as an absolute size; the player's own size is used instead."""
-    import re as _re
-    for c in cues:
-        c.text = _re.sub(r"</?font[^>]*>|</?b>", "", c.text).strip()
-    return cues
+                return [], None
+        return _read_sub(out)
+    return _read_sub(spec) if os.path.exists(spec) else ([], None)
 
 
 class _Progress:
@@ -186,10 +195,16 @@ def _process(job, log, P, force):
         R["render"] = json.load(open(track + ".json", encoding="utf-8"))
         audios.append((track, d.lang, d.name, d.default))
         # CC subtitles: pieces shifted onto the joined dub timeline, then mapped and checked
-        cues = []
+        cues, docs = [], []
         for p, spec, st in zip(d.paths, d.sub_paths or [""] * len(d.paths), starts):
-            for c in _piece_subs(p, spec, job.work_dir, f"{d.label}_{os.path.basename(p)}"):
-                cues.append(subs.Cue(c.start + st, c.end + st, c.text))
+            piece, doc = _piece_subs(p, spec, job.work_dir, f"{d.label}_{os.path.basename(p)}")
+            if doc:
+                docs.append(doc)
+            for c in piece:
+                cues.append(subs.Cue(c.start + st, c.end + st, c.text, c.raw))
+        ass = subs.merge_ass_docs(docs)
+        if ass:                      # ASS output: only events that came from an ASS file
+            cues = [c for c in cues if c.raw is not None]
         if cues:
             mapped = subs.apply_mapping(cues, mapping)
             final = mapped
@@ -209,8 +224,12 @@ def _process(job, log, P, force):
                 final, st_ = subs.refine_with_transcript(mapped, chars)
                 R["subs"] = {k: v for k, v in st_.items() if k != "offset_curve"}
                 R["qa"] = subqa.check(final, chars)
-            sp = os.path.join(job.work_dir if job.overwrite else job.out_dir, f"{job.name}.{d.label}.srt")
-            subs.write_srt(final, sp)
+            ext = ".ass" if ass else ".srt"
+            sp = os.path.join(job.work_dir, f"{job.name}.{d.label}{ext}")
+            subs.write_ass(final, ass, sp) if ass else subs.write_srt(final, sp)
+            if d.save_sub:                   # beside the video as well (it is muxed in either way)
+                import shutil
+                shutil.copyfile(sp, os.path.join(job.out_dir, os.path.basename(sp)))
             subtracks.append((sp, d.lang, d.sub_name, False))
         # stretches of the episode with no dub audio (Japanese fill instead)
         q = R.setdefault("qa", {"verdict": "no transcript"})

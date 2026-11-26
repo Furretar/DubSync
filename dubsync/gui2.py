@@ -434,12 +434,19 @@ class TimelineDelegate(QStyledItemDelegate):
     """A black bar the length of the episode, yellow where the dub's audio is used."""
 
     def paint(self, p, opt, idx):
-        r = opt.rect.adjusted(4, 5, -4, -5)
+        r = QRectF(opt.rect.adjusted(4, 5, -4, -5))
         p.save()
         p.fillRect(r, QColor("#000000"))
-        for a, b in idx.data(SPANS) or []:
-            x0 = r.left() + round(a * r.width()); x1 = r.left() + round(b * r.width())
-            p.fillRect(QRect(x0, r.top(), max(1, x1 - x0), r.height()), ACCENT)
+        px = 1.0 / max(1.0, r.width())            # spans less than a pixel apart join up
+        merged = []
+        for a, b in sorted(idx.data(SPANS) or []):
+            if merged and a - merged[-1][1] < px:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        for a, b in merged:
+            x0 = r.left() + a * r.width(); x1 = r.left() + b * r.width()
+            p.fillRect(QRectF(x0, r.top(), max(1.0, x1 - x0), r.height()), ACCENT)
         p.restore()
 
 
@@ -682,7 +689,6 @@ class Main(QMainWindow):
         self.tabs.addTab(self._tab_dubs(), "Dub Video/Audio")
         self.tabs.addTab(self._tab_subs(), "Subtitles")
         self.tabs.addTab(self._tab_run(), "Sync && Mux")
-        self.tabs.addTab(self._tab_check(), "Check")
         self.tabs.currentChanged.connect(lambda i: self._show_queue() if i == 3 else None)
         v.addWidget(self.tabs, 1)
         self._load_dub(0)
@@ -789,11 +795,17 @@ class Main(QMainWindow):
             eh.addWidget(wdg)
         eh.addStretch(1)
         self.whisper = QCheckBox("Adjust timings using auto-generated subtitles (Whisper)"); self.whisper.toggled.connect(lambda b: self._sub_set("whisper", b))
+        self.sub_separate = QCheckBox("Save subtitles separately")
+        self.sub_separate.setToolTip("Also save the synced subtitle file beside the output video "
+                                     "(off: only the video, with the subtitles inside)")
+        self.sub_separate.toggled.connect(lambda b: self._sub_set("sub_separate", b))
         self.sub_emb_label = QLabel("Embedded")
         for r_, (lab, wid) in enumerate((("Source", self.sub_mode), ("Track name", self.sub_name),
                                          (self.sub_emb_label, self.sub_emb))):
             g.addWidget(lab if isinstance(lab, QLabel) else QLabel(lab), r_, 0); g.addWidget(wid, r_, 1)
-        g.addWidget(self.whisper, 3, 1)
+        chk_row = QHBoxLayout(); chk_row.addWidget(self.whisper); chk_row.addSpacing(18)
+        chk_row.addWidget(self.sub_separate); chk_row.addStretch(1)
+        g.addLayout(chk_row, 3, 1)
         g.setColumnStretch(1, 1)
         # folder mode: dub files on the left, the subtitle files lined up against them on the right
         self.sub_panel = QWidget(); ph = QHBoxLayout(self.sub_panel); ph.setContentsMargins(0, 0, 0, 0)
@@ -874,72 +886,6 @@ class Main(QMainWindow):
         split.addWidget(top); split.addWidget(dt); split.setSizes([520, 300])
         v.addWidget(split, 1)
         return w
-
-    # ---------------- Check: every finished item under a work folder
-    def _tab_check(self):
-        w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.chk_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
-        self.chk_bar = FolderBar("Work folder")
-        self.chk_bar.set(os.environ.get("DUBSYNC_CHECK_DIR") or os.path.join(APP_DIR, "work"))
-        hint = QLabel("Each finished episode's subtitles are compared with a Whisper transcript of its dub "
-                      "audio. Listed: lines the audio does not contain, speech without subtitles, "
-                      "repeated lines, and stretches with no dub audio."); hint.setObjectName("muted"); hint.setWordWrap(True)
-        row = QHBoxLayout()
-        scan = QPushButton("Scan"); scan.setObjectName("primary"); scan.clicked.connect(self.scan_checks)
-        self.chk_all = QCheckBox("Show all (not only problems)"); self.chk_all.toggled.connect(self.scan_checks)
-        self.chk_status = QLabel(""); self.chk_status.setObjectName("muted")
-        row.addWidget(scan); row.addWidget(self.chk_all); row.addSpacing(12); row.addWidget(self.chk_status, 1)
-        self.chk_table = table(["Item", "Dub", "Verdict", "Heard", "Covered", "No dub", "Why"], stretch=(6,))
-        self.chk_table.itemSelectionChanged.connect(self._chk_detail)
-        on_delete(self.chk_table, self._remove_checks)
-        self.chk_detail = QPlainTextEdit(); self.chk_detail.setReadOnly(True)
-        split = QSplitter(Qt.Vertical); split.addWidget(self.chk_table); split.addWidget(self.chk_detail)
-        split.setSizes([520, 260])
-        v.addWidget(card(self.chk_bar, hint, row)); v.addWidget(split, 1)
-        self.chk_reports = []
-        return w
-
-    def scan_checks(self):
-        import glob as _glob
-        root, show_all = self.chk_bar.text(), self.chk_all.isChecked()
-
-        def work():
-            items = []
-            for rp in sorted(_glob.glob(os.path.join(root, "**", "report.json"), recursive=True)):
-                try:
-                    rep = json.load(open(rp, encoding="utf-8"))
-                except (ValueError, OSError):
-                    continue
-                for k, d in rep.get("dubs", {}).items():
-                    q = d.get("qa")
-                    if q is None or (q.get("verdict") != "check" and not show_all):
-                        continue
-                    items.append((rep, k, q))
-            return items
-        self.bg("check", "Reading reports", work, self._checks_ready)
-
-    def _checks_ready(self, items):
-        self.chk_reports = items
-        t = self.chk_table
-        t.setRowCount(len(items))
-        for i, (rep, k, q) in enumerate(items):
-            bad = q.get("verdict") == "check"
-            pct = lambda x: f"{x:.0%}" if isinstance(x, (int, float)) else "—"
-            for c, (txt, col) in enumerate(((rep.get("name", ""), None), (k, None),
-                                            (q.get("verdict", ""), BAD if bad else OK),
-                                            (pct(q.get("line_match")), None), (pct(q.get("coverage")), None),
-                                            (f"{q.get('hole_s', 0):.0f} s" if q.get("hole_s") else "", None),
-                                            ("; ".join(q.get("reasons", [])), None))):
-                t.setItem(i, c, cell(txt, col))
-        n_bad = sum(1 for _, _, q in items if q.get("verdict") == "check")
-        self.chk_status.setText(f"{n_bad} tracks need a look" + (f" of {len(items)}" if self.chk_all.isChecked() else ""))
-
-    def _chk_detail(self):
-        rows = self._sel_rows(self.chk_table)
-        if not rows:
-            return
-        rep, k, _ = self.chk_reports[rows[0]]
-        self.chk_detail.setPlainText(check_text({"dubs": {k: rep["dubs"][k]}, "cross_dub": rep.get("cross_dub"),
-                                                 "dropped": rep.get("dropped")}))
 
     # ---------------- state helpers
     def _save(self):
@@ -1148,6 +1094,7 @@ class Main(QMainWindow):
         self.sub_sel.blockSignals(False)
         self.sub_code.setText(d.sub_lang); self.sub_lang_box.set_code(d.sub_lang)
         self.whisper.blockSignals(True); self.whisper.setChecked(d.whisper); self.whisper.blockSignals(False)
+        self.sub_separate.blockSignals(True); self.sub_separate.setChecked(d.sub_separate); self.sub_separate.blockSignals(False)
         self._sub_vis()
 
     def _sub_set(self, k, v):
@@ -1530,12 +1477,6 @@ class Main(QMainWindow):
             self.rows[i]["dubs"][d.label] = []
         self._rows_edited()
 
-    def _remove_checks(self):
-        rows = self._sel_rows(self.chk_table)
-        for i in reversed(rows):
-            self.chk_table.removeRow(i)
-            del self.chk_reports[i]
-
     def _sel_rows(self, t):
         return sorted({i.row() for i in t.selectedItems()})
 
@@ -1578,7 +1519,7 @@ class Main(QMainWindow):
             q = d.get("qa") or {}
             s = f"{k} max {v.get('max_ms', 0):.0f} ms"
             if q.get("line_match") is not None:
-                s += f", subs {q['line_match']:.0%} heard"
+                s += f", {q['line_match']:.0%} of lines successfully matched"
             if q.get("hole_s"):
                 s += f", {q['hole_s']:.0f} s no dub"
             parts.append(s)
@@ -1598,7 +1539,8 @@ class Main(QMainWindow):
                 continue
             for key, d in (rep.get("dubs") or {}).items():
                 q = d.get("qa") or {}
-                why = list(q.get("reasons") or [])
+                why = [_re.sub(r"only (\d+%) of lines heard in the audio", r"\1 of lines successfully matched", x)
+                       for x in q.get("reasons") or []]      # older reports
                 if not d.get("ok", True):
                     v = d.get("verify") or {}
                     if v.get("over_50ms"):

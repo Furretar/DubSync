@@ -42,6 +42,7 @@ class DubSource:
     sub_lang: str = ""
     sub_name: str = ""
     whisper: bool = True
+    sub_separate: bool = False        # also save the synced subtitle file beside the output video
     overrides: dict = field(default_factory=dict)   # ref path -> [dub paths] set by hand
     sub_files: list = field(default_factory=list)   # subtitle files, row by row against dub_order()
 
@@ -205,7 +206,7 @@ class Project:
                 dubs.append(Dub(label=re.sub(r"\W+", "", d.label.lower()) or "dub", paths=paths, name=name,
                                 lang=lang, default=d.default, stream=stream,
                                 sub_paths=self.sub_paths(d, paths, hardsub_dir, maps[d.label], subs_of),
-                                sub_name=d.sub_name))
+                                sub_name=d.sub_name, save_sub=d.sub_separate))
             if dubs:
                 out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder or os.path.dirname(row["ref"]),
                                     overwrite=not self.out_folder,

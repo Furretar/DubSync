@@ -69,7 +69,7 @@ def check(cues, chars, keep_lines=40):
               and cues[q].start - cues[p].end < 1.0) / max(1, len(idx))
     reasons = []
     if line_match < MIN_LINE:
-        reasons.append(f"only {line_match:.0%} of lines heard in the audio")
+        reasons.append(f"{line_match:.0%} of lines successfully matched")
     if coverage < MIN_COVER:
         reasons.append(f"only {coverage:.0%} of speech has a subtitle")
     if dup > MAX_DUP:

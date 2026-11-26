@@ -1,5 +1,6 @@
-"""Subtitle handling: parse/write SRT, map through the audio Mapping, and refine
-against a Whisper transcript of the synced dub audio."""
+"""Subtitle handling: parse/write SRT and ASS (an ASS file stays ASS: only the times
+change), map through the audio Mapping, and refine against a Whisper transcript of the
+synced dub audio."""
 import difflib
 import os
 import re
@@ -15,6 +16,7 @@ class Cue:
     start: float
     end: float
     text: str
+    raw: object = None       # ASS: the event's fields, written back unchanged except the times
 
 
 def _t(h, m, s, ms):
@@ -39,6 +41,111 @@ def read_srt(path):
                 cues.append(Cue(_t(*g[:4]), _t(*g[4:]), "\n".join(lines[i + 1:]).strip()))
                 break
     return cues
+
+
+def _decode(path):
+    raw = open(path, "rb").read()
+    for enc in ("utf-8-sig", "utf-16", "gb18030", "big5"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def _ass_t(x):
+    h, m, s = x.strip().split(":")
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def _ass_fmt(t):
+    cs = int(round(max(0.0, t) * 100))
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def ass_plain(text):
+    """The words of an ASS event: no {override tags}, \\N as a line break."""
+    t = re.sub(r"\{[^}]*\}", "", text)
+    return t.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").strip()
+
+
+def read_ass(path):
+    """(cues, doc): Dialogue events as cues (text without tags, raw = all fields) and the
+    file's header (script info, styles) plus its [Events] Format line, to write it back."""
+    lines = _decode(path).splitlines()
+    head, fmt, cues, section, seen_events = [], None, [], "", False
+    for line in lines:
+        s_ = line.strip()
+        low = s_.lower()
+        if low.startswith("[") and low.endswith("]"):
+            if seen_events and low != "[events]":
+                section = "ignore"       # a second header pasted after the events: not used
+                continue
+            section = low
+            seen_events = seen_events or low == "[events]"
+            if section != "[events]" and line not in head:
+                head.append(line)
+            continue
+        if section == "ignore":
+            continue
+        if section != "[events]":
+            if not (section == "" and not s_) and line not in head[-1:]:
+                head.append(line)
+            continue
+        if low.startswith("format:"):
+            fmt = fmt or [f.strip().lower() for f in s_.split(":", 1)[1].split(",")]
+        elif low.startswith("dialogue:") and fmt:
+            vals = s_.split(":", 1)[1].lstrip().split(",", len(fmt) - 1)
+            if len(vals) != len(fmt):
+                continue
+            f = dict(zip(fmt, vals))
+            try:
+                cues.append(Cue(_ass_t(f["start"]), _ass_t(f["end"]), ass_plain(f.get("text", "")), raw=vals))
+            except (KeyError, ValueError):
+                continue
+    fmt = fmt or ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
+    while head and not head[-1].strip():
+        head.pop()
+    names = {"layer": "Layer", "start": "Start", "end": "End", "style": "Style", "name": "Name", "marginl": "MarginL",
+             "marginr": "MarginR", "marginv": "MarginV", "effect": "Effect", "text": "Text", "actor": "Actor"}
+    head += ["", "[Events]", "Format: " + ", ".join(names.get(x, x.capitalize()) for x in fmt)]
+    return cues, {"head": head, "format": fmt}
+
+
+def merge_ass_docs(docs):
+    """One header for pieces from several files: the first file's, plus styles it lacks."""
+    if not docs:
+        return None
+    head = list(docs[0]["head"])
+    names = {l.split(":", 1)[1].split(",")[0].strip() for l in head if l.strip().lower().startswith("style:")}
+    extra = []
+    for d in docs[1:]:
+        for l in d["head"]:
+            if l.strip().lower().startswith("style:"):
+                n = l.split(":", 1)[1].split(",")[0].strip()
+                if n not in names:
+                    names.add(n); extra.append(l)
+    if extra:
+        last = max(i for i, l in enumerate(head) if l.strip().lower().startswith(("style:", "format:")) and
+                   i < next((k for k, x in enumerate(head) if x.strip().lower() == "[events]"), len(head)))
+        head[last + 1:last + 1] = extra
+    return {"head": head, "format": docs[0]["format"]}
+
+
+def write_ass(cues, doc, path):
+    fmt = doc["format"]
+    i_s, i_e = fmt.index("start"), fmt.index("end")
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write("\n".join(doc["head"]).rstrip("\n") + "\n")
+        for c in sorted(cues, key=lambda c: c.start):
+            if c.raw is None or c.end <= 0 or c.end <= c.start:
+                continue
+            vals = list(c.raw)
+            vals[i_s], vals[i_e] = _ass_fmt(c.start), _ass_fmt(c.end)
+            f.write("Dialogue: " + ",".join(vals) + "\n")
 
 
 def _fmt(t):
@@ -85,7 +192,7 @@ def apply_mapping(cues, mapping, sub_offset=0.0, max_gap=MAX_GAP):
     cues = [c for c, k in zip(cues, keep) if k]
     st = mapping.dub_to_ref_nearest(np.array([c.start + sub_offset for c in cues]))
     en = mapping.dub_to_ref_nearest(np.array([c.end + sub_offset for c in cues]))
-    return [Cue(float(a), float(max(b, a + 0.2)), c.text) for a, b, c in zip(st, en, cues)]
+    return [Cue(float(a), float(max(b, a + 0.2)), c.text, c.raw) for a, b, c in zip(st, en, cues)]
 
 
 # ---------------------------------------------------------------- whisper refinement
@@ -232,7 +339,7 @@ def refine_with_transcript(cues, chars, min_shift=0.15, win=7, bias=WHISPER_BIAS
     full = levels[np.searchsorted(idx, near)]
     applied = np.where(np.abs(full) >= min_shift, full, 0.0)
     smooth = levels
-    out = [Cue(c.start + d, c.end + d, c.text) for c, d in zip(cues, applied)]
+    out = [Cue(c.start + d, c.end + d, c.text, c.raw) for c, d in zip(cues, applied)]
     stats = {"matched": int(matched.sum()), "lines": len(cues),
              "median_offset_ms": float(np.median(vals) * 1000),
              "shifted_lines": int((applied != 0).sum()),
