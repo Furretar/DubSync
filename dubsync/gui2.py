@@ -567,6 +567,7 @@ class Main(QMainWindow):
         self.worker = None
         self.track_cache, self.probing, self.probe_workers = {}, set(), []
         self.run_dubs = {}
+        self.sizes, self.queue_dirty = {}, False
         self._match_timer = QTimer(self); self._match_timer.setSingleShot(True)
         self._match_timer.timeout.connect(lambda: self.fill_match())
 
@@ -584,6 +585,7 @@ class Main(QMainWindow):
         self.tabs.addTab(self._tab_subs(), "Subtitles")
         self.tabs.addTab(self._tab_run(), "Sync && Mux")
         self.tabs.addTab(self._tab_check(), "Check")
+        self.tabs.currentChanged.connect(lambda i: self._show_queue() if i == 3 else None)
         v.addWidget(self.tabs, 1)
         self._load_dub(0)
         self.refresh_all()
@@ -595,7 +597,7 @@ class Main(QMainWindow):
         self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), setattr(self.p, "ref_skip", []), setattr(self.p, "ref_order", []),
                                                self.refresh_all()))
         hint = QLabel("The release whose video, audio and subtitles are kept; dubs are synced onto its "
-                      "timeline. Output files are named after these files."); hint.setObjectName("muted"); hint.setWordWrap(True)
+                      "timeline."); hint.setObjectName("muted"); hint.setWordWrap(True)
         self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
         on_move(self.ref_table, self._ref_move)
         on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
@@ -619,7 +621,7 @@ class Main(QMainWindow):
         self.dub_bar = FolderBar("Dub audio / video")
         self.dub_bar.changed.connect(lambda t: self._dub_set("folder", t, rescan=True))
         self.track_name = QLineEdit()
-        self.track_name.setPlaceholderText("Enter a track name (blank = the name of the dub's audio track)")
+        self.track_name.setPlaceholderText("Enter a track name")
         self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
         self.dub_clear = ClearButton("dub files", move=self._dub_move); self.dub_clear.clicked.connect(self._dub_trash)
         name_row = QHBoxLayout(); nl = QLabel("Track name"); nl.setMinimumWidth(150)
@@ -1038,9 +1040,14 @@ class Main(QMainWindow):
         """Reference files in a hand-made order (the order they are listed and run in)."""
         if self._busy():
             return
-        refs, rows = move_block(self.p.ref_files(), self._sel_rows(self.ref_table), step)
-        self.p.ref_order = refs
-        self.refresh_all(); select_rows(self.ref_table, rows)
+        sel = self._sel_rows(self.ref_table)
+        order, rows = move_block(list(range(len(self.rows))), sel, step)
+        if rows == sel:
+            return
+        self.rows = [self.rows[k] for k in order]
+        self.p.ref_order = [r["ref"] for r in self.rows]
+        self._save(); self.fill_ref(); self.fill_match(); self._after_rows_changed()
+        select_rows(self.ref_table, rows)
 
     def _dub_move(self, step):
         """Move the selected dub files up or down against the reference files (fixes a pairing)."""
@@ -1052,7 +1059,9 @@ class Main(QMainWindow):
         for r, old, files in zip(self.rows, col, new):
             if files != old:
                 d.overrides[r["ref"]] = files
-        self.refresh_all(); select_rows(self.match, rows)
+                r["dubs"][d.label] = files
+        self._save(); self.fill_match(); self._after_rows_changed()
+        select_rows(self.match, rows)
 
     def _sub_remove(self):
         for it in self.sub_right.selectedItems():
@@ -1092,27 +1101,57 @@ class Main(QMainWindow):
     # ---------------- pairing / tables
     def refresh_all(self):
         self._save()
-        refs = self.p.ref_files()
-        self.ref_table.setRowCount(len(refs))
-        for i, r in enumerate(refs):
-            self.ref_table.setItem(i, 0, cell(Project.episode_of(r)))
-            self.ref_table.setItem(i, 1, cell(os.path.basename(r), tip=r))
-            self.ref_table.setItem(i, 2, cell(f"{os.path.getsize(r) / 2 ** 20:,.0f} MB"))
         self.rows = self.p.rows()
-        self.fill_match(); self.fill_queue()
+        self.fill_ref(); self.fill_match(); self.fill_queue()
         if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
             self._fill_sub_lists()
+
+    def fill_ref(self):
+        refs = [r["ref"] for r in self.rows]
+        self.ref_table.setUpdatesEnabled(False)
+        self.ref_table.setRowCount(len(refs))
+        for i, r in enumerate(refs):
+            if r not in self.sizes:
+                try:
+                    self.sizes[r] = os.path.getsize(r)
+                except OSError:
+                    self.sizes[r] = 0
+            self.ref_table.setItem(i, 0, cell(Project.episode_of(r)))
+            self.ref_table.setItem(i, 1, cell(os.path.basename(r), tip=r))
+            self.ref_table.setItem(i, 2, cell(f"{self.sizes[r] / 2 ** 20:,.0f} MB"))
+        self.ref_table.setUpdatesEnabled(True)
+
+    def _after_rows_changed(self):
+        """Queue and subtitle lists follow the new order; the queue (it reads every
+        report) is redrawn when its tab is shown."""
+        self.queue_dirty = True
+        if self.tabs.currentIndex() == 3:
+            self._show_queue()
+        if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
+            self._fill_sub_lists()
+
+    def _show_queue(self):
+        if self.queue_dirty:
+            self.queue_dirty = False
+            self.fill_queue()
 
     def fill_match(self):
         d = self.cur_dub()
         if d is None:
             return
+        self.match.setUpdatesEnabled(False)
+        try:
+            self._fill_match(d)
+        finally:
+            self.match.setUpdatesEnabled(True)
+
+    def _fill_match(self, d):
         self.match.setRowCount(len(self.rows))
         for i, r in enumerate(self.rows):
             files = r["dubs"].get(d.label, [])
             self.match.setItem(i, 0, cell(Project.episode_of(r["ref"])))
             self.match.setItem(i, 1, cell(os.path.basename(r["ref"]), tip=r["ref"]))
-            txt = " + ".join(os.path.basename(f) for f in files) if files else "— no dub —"
+            txt = " + ".join(os.path.basename(f) for f in files) if files else "---"
             self.match.setItem(i, 2, cell(txt, None if files else MUTED, "\n".join(files)))
             if r["ref"] in d.overrides:
                 self.match.item(i, 2).setForeground(ACCENT)
@@ -1343,7 +1382,15 @@ def theme(app):
 
 
 def main():
+    if os.name == "nt":
+        # its own taskbar entry and icon instead of python's
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Furretar.DubSync")
+        except (AttributeError, OSError):
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(os.path.join(ICONS, "dubsync.svg")))
     theme(app)
     w = Main(); w.show()
     if os.environ.get("DUBSYNC_SCREENSHOT"):
