@@ -359,7 +359,8 @@ def mux(video_path, dub_audio_path, sub_path, out_path, style=None, **legacy):
 
 
 def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fraction=None,
-              track_edits=None, to_srt=False, work_dir=None, layout=None, audio_keys=None, sub_keys=None):
+              track_edits=None, to_srt=False, work_dir=None, layout=None, audio_keys=None, sub_keys=None,
+              _fixed=False):
     """Video file (its tracks) + several dub audios + their subs -> MKV.
     audios/subs_: [(path, lang, name, default)]. Order: video, dub audios, the video's audio,
     dub subs, the video's subs. The video's audio in default_audio_lang becomes default.
@@ -472,5 +473,24 @@ def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fra
             msgs.append(line.strip())
     if p.wait() not in (0, 1):
         errs = [re.sub(r"^#GUI#(error|warning) ", "", x) for x in msgs if x.startswith(("#GUI#error", "#GUI#warning"))]
+        if any("unsupported audio format" in e.lower() for e in errs) and not _fixed and work_dir:
+            # e.g. ADPCM audio in an old AVI, which mkvmerge cannot read: the same file with its
+            # audio as FLAC (lossless; video and subtitles copied) is muxed instead
+            fixed = os.path.join(work_dir, "reference_flac.mkv")
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-fflags", "+genpts", "-i", video_path, "-map", "0", "-c", "copy",
+                                "-c:a", "flac", fixed], capture_output=True, text=True)
+            if r.returncode == 0:
+                try:
+                    os.remove(out_path + ".part")
+                except OSError:
+                    pass
+                try:
+                    return mux_multi(fixed, audios, subs_, out_path, default_audio_lang, fraction, track_edits,
+                                     to_srt, work_dir, layout, audio_keys, sub_keys, _fixed=True)
+                finally:
+                    try:
+                        os.remove(fixed)
+                    except OSError:
+                        pass
         raise RuntimeError("mkvmerge failed: Error: " + "\n".join(errs or msgs[-5:]))
     os.replace(out_path + ".part", out_path)
