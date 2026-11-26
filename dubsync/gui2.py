@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QPlainTextEdit, QSplitter, QAbstractItemView, QProgressBar, QMessageBox, QSpinBox,
     QFrame, QStackedWidget, QSizePolicy, QListWidget, QListWidgetItem, QCompleter, QStyledItemDelegate, QStyle)
 
-from .project import Project, DubSource, SUB_MODES
+from .project import media_in, natural_key, Project, DubSource, SUB_MODES
 from .languages import (normalize as lang_code, name as lang_name, first_audio_language,
                         audio_tracks, TABLE_URL)
 from .library import ep_label
@@ -154,16 +154,8 @@ class DropList(QListWidget):
 
     def dropEvent(self, e):
         if e.mimeData().hasUrls():
-            files = []
-            for u in e.mimeData().urls():
-                f = u.toLocalFile()
-                if os.path.isdir(f):
-                    files += sorted(os.path.join(f, x) for x in os.listdir(f) if x.lower().endswith(SUB_EXT))
-                elif f.lower().endswith(SUB_EXT):
-                    files.append(f)
-            target = self.indexAt(e.position().toPoint()).row()
-            for k, f in enumerate(files):
-                self.add_path(f, None if target < 0 else target + k)
+            for f in media_in([u.toLocalFile() for u in e.mimeData().urls()], SUB_EXT):
+                self.add_path(f)           # dropped files go after the current list
             e.acceptProposedAction()
             self.changed.emit()
         else:
@@ -269,24 +261,74 @@ def table(headers, stretch=()):
     return t
 
 
+def move_block(items, rows, step):
+    """items with the selected rows moved one place up (-1) or down (+1) as a block:
+    (new items, new rows); unchanged when the block already touches that end."""
+    rows = sorted(rows)
+    if not rows or (step < 0 and rows[0] == 0) or (step > 0 and rows[-1] == len(items) - 1):
+        return list(items), rows
+    sel = set(rows)
+    out = list(items)
+    for r in (rows if step < 0 else reversed(rows)):
+        n = r + step
+        if n not in sel:
+            out[r], out[n] = out[n], out[r]
+        sel.discard(r); sel.add(n)
+    return out, [r + step for r in rows]
+
+
+def icon_button(svg, tip, fn):
+    b = QPushButton(); b.setObjectName("icon"); b.setIconSize(QSize(20, 20)); b.setCursor(Qt.PointingHandCursor)
+    b.setIcon(QIcon(os.path.join(ICONS, svg))); b.setToolTip(tip); b.clicked.connect(fn)
+    return b
+
+
 class ClearButton(QPushButton):
     """Red trash: removes everything in the tab. Grey while rows are selected: removes
-    only those."""
+    only those, and up/down buttons (or Ctrl+Up/Down) move them."""
 
-    def __init__(self, what):
+    def __init__(self, what, move=None):
         super().__init__()
         self.setObjectName("icon"); self.setIconSize(QSize(20, 20)); self.setCursor(Qt.PointingHandCursor)
         self.what = what
+        self.moves = []
+        if move:
+            self.moves = [icon_button("move-up.svg", "Move the selected up (Ctrl+Up)", lambda: move(-1)),
+                          icon_button("move-down.svg", "Move the selected down (Ctrl+Down)", lambda: move(1))]
         self.set_selected(False)
 
     def set_selected(self, sel):
         self.selected = sel
         self.setIcon(QIcon(os.path.join(ICONS, "trash-gray.svg" if sel else "trash-red.svg")))
         self.setToolTip(f"Remove the selected {self.what}" if sel else f"Remove all {self.what}")
+        for b in self.moves:
+            b.setVisible(sel)
+
+    def setVisible(self, v):
+        super().setVisible(v)
+        for b in self.moves:
+            b.setVisible(v and self.selected)
 
     def row(self):
-        h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.addStretch(1); h.addWidget(self)
+        h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.addStretch(1)
+        for b in self.moves + [self]:
+            h.addWidget(b)
         return h
+
+
+def on_move(widget, fn):
+    """Ctrl+Up / Ctrl+Down while the widget has focus: fn(-1) / fn(1)."""
+    QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Up), widget, lambda: fn(-1), context=Qt.WidgetWithChildrenShortcut)
+    QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Down), widget, lambda: fn(1), context=Qt.WidgetWithChildrenShortcut)
+
+
+def select_rows(view, rows):
+    from PySide6.QtCore import QItemSelectionModel
+    sm = view.selectionModel(); sm.clearSelection()
+    for r in rows:
+        sm.select(view.model().index(r, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
+    if rows:
+        view.scrollTo(view.model().index(rows[0], 0))
 
 
 def on_delete(widget, fn):
@@ -548,15 +590,16 @@ class Main(QMainWindow):
 
     # ---------------- Reference video
     def _tab_reference(self):
-        w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.ref_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = DropPage(); w.dropped.connect(self._ref_dropped); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         self.ref_bar = FolderBar("Reference video"); self.ref_bar.set(self.p.ref_folder)
-        self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), setattr(self.p, "ref_skip", []),
+        self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), setattr(self.p, "ref_skip", []), setattr(self.p, "ref_order", []),
                                                self.refresh_all()))
         hint = QLabel("The release whose video, audio and subtitles are kept; dubs are synced onto its "
                       "timeline. Output files are named after these files."); hint.setObjectName("muted"); hint.setWordWrap(True)
         self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
+        on_move(self.ref_table, self._ref_move)
         on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
-        self.ref_clear = ClearButton("reference files"); self.ref_clear.clicked.connect(self._ref_trash)
+        self.ref_clear = ClearButton("reference files", move=self._ref_move); self.ref_clear.clicked.connect(self._ref_trash)
         self.ref_table.itemSelectionChanged.connect(lambda: self.ref_clear.set_selected(bool(self.ref_table.selectedItems())))
         v.addWidget(card(self.ref_bar, self.ref_clear.row(), hint)); v.addWidget(self.ref_table, 1)
         return w
@@ -578,7 +621,7 @@ class Main(QMainWindow):
         self.track_name = QLineEdit()
         self.track_name.setPlaceholderText("Enter a track name (blank = the name of the dub's audio track)")
         self.track_name.editingFinished.connect(lambda: self._dub_set("name", self.track_name.text()))
-        self.dub_clear = ClearButton("dub files"); self.dub_clear.clicked.connect(self._dub_trash)
+        self.dub_clear = ClearButton("dub files", move=self._dub_move); self.dub_clear.clicked.connect(self._dub_trash)
         name_row = QHBoxLayout(); nl = QLabel("Track name"); nl.setMinimumWidth(150)
         name_row.addWidget(nl); name_row.addWidget(self.track_name, 1)
         code_link = QLabel(f'<a href="{TABLE_URL}" style="color:{ACCENT.name()}">Code</a>')
@@ -600,10 +643,11 @@ class Main(QMainWindow):
             lrow.addWidget(wdg)
         lrow.addSpacing(18); lrow.addWidget(self.default); lrow.addStretch(1)
         self.match = table(["Episode", "Reference file", "Dub file(s)", "Audio track used"], stretch=(1, 2, 3))
-        drop_hint = QLabel("Drop the dub's video or audio files here: the folder is set and the language is read from the first "
-                           "file's first audio track. Files without a matching audio track are shown in red.")
+        drop_hint = QLabel("Dropped dub files are added in name order after the current dub files; the language is read "
+                           "from the first file's first audio track. Files without a matching audio track are shown in red.")
         drop_hint.setObjectName("muted"); drop_hint.setWordWrap(True)
         on_delete(self.match, self._remove_dub_files)
+        on_move(self.match, self._dub_move)
         self.match.itemSelectionChanged.connect(lambda: self.dub_clear.set_selected(bool(self.match.selectedItems())))
         v.addLayout(top); v.addWidget(card(self.dub_bar, self.dub_clear.row(), name_row, lrow, drop_hint)); v.addWidget(self.match, 1)
         return w
@@ -648,7 +692,8 @@ class Main(QMainWindow):
             b_ = QPushButton(text); b_.clicked.connect(fn); bv.addWidget(b_)
         bv.addStretch(1)
         ph.addLayout(lv, 1); ph.addLayout(rv, 1); ph.addLayout(bv)
-        self.sub_clear = ClearButton("subtitle files"); self.sub_clear.clicked.connect(self._sub_trash)
+        self.sub_clear = ClearButton("subtitle files", move=self._sub_move); self.sub_clear.clicked.connect(self._sub_trash)
+        on_move(self.sub_right, self._sub_move)
         self.sub_right.itemSelectionChanged.connect(lambda: self.sub_clear.set_selected(bool(self.sub_right.selectedItems())))
         v.addLayout(top); v.addWidget(card(hint, g, self.sub_clear.row())); v.addWidget(self.sub_panel, 1)
         v.addStretch(0)      # keeps the settings at the top while the file lists are hidden
@@ -860,18 +905,36 @@ class Main(QMainWindow):
                     self._set_language(code)
                 return
 
-    def _dub_dropped(self, paths):
-        """Files or a folder dropped on the dub tab: use their folder and the language of the
-        first file's first audio track."""
-        d = self.cur_dub()
-        if d is None:
+    def _ref_dropped(self, paths):
+        """Dropped reference files (or a folder's) go after the current list, in name order."""
+        if self._busy():
             return
-        folder = paths[0] if os.path.isdir(paths[0]) else os.path.dirname(paths[0])
-        d.folder = folder
-        self.dub_bar.set(folder)
-        files = sorted(paths) if not os.path.isdir(paths[0]) else d.files()
-        self._language_from_files(files)
+        have = set(self.p.ref_files())
+        new = [f for f in media_in(paths) if f not in have]
+        self.p.ref_skip = [f for f in self.p.ref_skip if f not in new]
+        self.p.ref_added += [f for f in new if f not in self.p.ref_added]
+        self.refresh_all()
+
+    def _dub_dropped(self, paths):
+        """Dropped dub files (or a folder's), in name order, fill the episodes after the last
+        one that has a dub file; the language comes from the first file if none is chosen."""
+        d = self.cur_dub()
+        if d is None or self._busy():
+            return
+        col = [r["dubs"].get(d.label) or [] for r in self.rows]
+        have = {f for fs in col for f in fs}
+        new = [f for f in media_in(paths) if f not in have]
+        if not new:
+            return
+        self._language_from_files(new)
+        start = max((i + 1 for i, fs in enumerate(col) if fs), default=0)
+        for r, f in zip(self.rows[start:], new):
+            d.overrides[r["ref"]] = [f]
+        left = len(new) - len(self.rows[start:])
         self._save(); self.refresh_all()
+        if left > 0:
+            QMessageBox.information(self, "DubSync", f"{left} dropped file(s) were left out: there are no more "
+                                    "reference episodes after the current dub files.")
 
     @staticmethod
     def _folder_dropped(paths, bar):
@@ -881,12 +944,7 @@ class Main(QMainWindow):
 
     def _subs_dropped(self, paths):
         """Subtitle files or folders dropped on the subtitle tab go into the file list."""
-        files = []
-        for p in paths:
-            if os.path.isdir(p):
-                files += [os.path.join(p, f) for f in sorted(os.listdir(p)) if f.lower().endswith(SUB_EXT)]
-            elif p.lower().endswith(SUB_EXT):
-                files.append(p)
+        files = media_in(paths, SUB_EXT)
         if not files:
             return
         k = [m[0] for m in SUB_MODES].index("folder")
@@ -972,12 +1030,29 @@ class Main(QMainWindow):
             self._sub_files_changed()
 
     def _sub_move(self, step):
-        rows = sorted({self.sub_right.row(it) for it in self.sub_right.selectedItems()}, reverse=step > 0)
-        for r in rows:
-            n = r + step
-            if 0 <= n < self.sub_right.count():
-                it = self.sub_right.takeItem(r); self.sub_right.insertItem(n, it); it.setSelected(True)
+        paths, rows = move_block(self.sub_right.paths(), [self.sub_right.row(it) for it in self.sub_right.selectedItems()], step)
+        self.sub_right.set_paths(paths); select_rows(self.sub_right, rows)
         self._sub_files_changed()
+
+    def _ref_move(self, step):
+        """Reference files in a hand-made order (the order they are listed and run in)."""
+        if self._busy():
+            return
+        refs, rows = move_block(self.p.ref_files(), self._sel_rows(self.ref_table), step)
+        self.p.ref_order = refs
+        self.refresh_all(); select_rows(self.ref_table, rows)
+
+    def _dub_move(self, step):
+        """Move the selected dub files up or down against the reference files (fixes a pairing)."""
+        d = self.cur_dub()
+        if d is None or self._busy():
+            return
+        col = [r["dubs"].get(d.label) or [] for r in self.rows]
+        new, rows = move_block(col, self._sel_rows(self.match), step)
+        for r, old, files in zip(self.rows, col, new):
+            if files != old:
+                d.overrides[r["ref"]] = files
+        self.refresh_all(); select_rows(self.match, rows)
 
     def _sub_remove(self):
         for it in self.sub_right.selectedItems():
@@ -990,7 +1065,7 @@ class Main(QMainWindow):
             return self._remove_refs(rows)
         if self._busy():
             return
-        self.ref_bar.set(""); self.p.ref_folder = ""; self.p.ref_skip = []
+        self.ref_bar.set(""); self.p.ref_folder = ""; self.p.ref_skip = []; self.p.ref_order = []; self.p.ref_added = []
         self.refresh_all()
 
     def _dub_trash(self):

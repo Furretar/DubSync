@@ -60,16 +60,23 @@ class Project:
     whisper_model: str = "small"
     dubs: list = field(default_factory=lambda: [DubSource()])
     ref_skip: list = field(default_factory=list)    # reference files removed by hand (Delete key)
+    ref_order: list = field(default_factory=list)   # reference files moved by hand (up/down)
+    ref_added: list = field(default_factory=list)   # reference files dropped in (after the folder's files)
 
     # -------- files
     def ref_files(self):
-        if not os.path.isdir(self.ref_folder):
-            return []
         out = []
-        for r, _, fs in os.walk(self.ref_folder):
-            out += [os.path.join(r, f) for f in fs if f.lower().endswith(AUDIO_EXT) and not f.endswith(".part")]
+        if os.path.isdir(self.ref_folder):
+            for r, _, fs in os.walk(self.ref_folder):
+                out += [os.path.join(r, f) for f in fs if f.lower().endswith(AUDIO_EXT) and not f.endswith(".part")]
         skip = set(self.ref_skip)
-        return sorted((p for p in out if p not in skip), key=_ref_sort_key)
+        out = sorted((p for p in out if p not in skip), key=_ref_sort_key)
+        seen = set(out)
+        out += [p for p in self.ref_added if p not in seen and p not in skip and os.path.isfile(p)]
+        if self.ref_order:
+            pos = {p: k for k, p in enumerate(self.ref_order)}
+            out.sort(key=lambda p: pos.get(p, len(pos)))      # stable: new files keep their place at the end
+        return out
 
     def out_name(self, ref):
         """Output name: the reference video's own file name."""
@@ -193,6 +200,24 @@ class Project:
         dk = set(DubSource.__dataclass_fields__)
         d["dubs"] = [DubSource(**{k: v for k, v in x.items() if k in dk}) for x in d.get("dubs", [])] or [DubSource()]
         return Project(**{k: v for k, v in d.items() if k in Project.__dataclass_fields__})
+
+
+def natural_key(p):
+    """Alphabetical, with numbers in numeric order (2 before 10)."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", os.path.basename(p))]
+
+
+def media_in(paths, exts=AUDIO_EXT):
+    """Files of the given types among dropped paths (folders: their files), in natural order."""
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            out += sorted((os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith(exts)
+                           and not f.endswith(".part")), key=natural_key)
+        elif p.lower().endswith(exts) and os.path.isfile(p):
+            out.append(p)
+    out = list(dict.fromkeys(out))          # each file once
+    return sorted(out, key=natural_key) if all(not os.path.isdir(p) for p in paths) else out
 
 
 def _ref_sort_key(p):
