@@ -59,7 +59,7 @@ python -m dubsync.hsocr 動画またはフォルダ 出力フォルダ
 
 ## 吹替の同期（GUI）
 
-`DubSyncGUI.py` を実行します（ダブルクリック、または `python DubSyncGUI.py`）。
+**DubSync** のショートカットをダブルクリックします（`01 InstallRequirements.bat` が作ります。コンソールのウィンドウは出ません）。または `python DubSyncGUI.py` を実行します。
 
 - **Japanese**：映像と音声を残す側のリリースのフォルダ。
 - **Dubs**：吹替のフォルダ（複数可）。話数で自動的に対応付け、手動で変更もできます。

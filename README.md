@@ -64,7 +64,7 @@ A 480p episode takes about 30-60 seconds.
 
 ## Syncing a dub (GUI)
 
-Run `DubSyncGUI.py` (double-click it, or `python DubSyncGUI.py`).
+Double-click the **DubSync** shortcut (made by `01 InstallRequirements.bat`; it starts the window without a console), or run `python DubSyncGUI.py`.
 
 - **Japanese**: the folder with the release whose video and audio are kept.
 - **Dubs**: one or more dub folders. Episodes are paired by their numbers; any pairing
