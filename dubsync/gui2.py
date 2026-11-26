@@ -60,7 +60,7 @@ QTabBar::tab:selected {{ color: {TEXT.name()}; border-bottom: 2px solid {ACCENT.
 QTabBar::tab:hover {{ color: {TEXT.name()}; }}
 QTableWidget {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 8px;
     gridline-color: {SURFACE2.name()}; alternate-background-color: #2f2935; }}
-QTableWidget::item:selected {{ background: {SURFACE2.name()}; color: {TEXT.name()}; }}
+QTableWidget::item:selected, QListWidget::item:selected {{ background: #5a4a1c; color: {TEXT.name()}; }}
 QHeaderView::section {{ background: {SURFACE.name()}; color: {MUTED.name()}; border: none;
     border-bottom: 1px solid {BORDER.name()}; padding: 6px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid {BORDER.name()}; border-radius: 4px; }}
@@ -339,6 +339,31 @@ def on_move(widget, fn):
     QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Down), widget, lambda: fn(1), context=Qt.WidgetWithChildrenShortcut)
     QShortcut(QKeySequence(Qt.CTRL | Qt.SHIFT | Qt.Key_Up), widget, lambda: fn(TOP), context=Qt.WidgetWithChildrenShortcut)
     QShortcut(QKeySequence(Qt.CTRL | Qt.SHIFT | Qt.Key_Down), widget, lambda: fn(BOTTOM), context=Qt.WidgetWithChildrenShortcut)
+
+
+def column_only(table, col):
+    """Keep the selection to one column: a click anywhere in a row selects that row's cell there."""
+    from PySide6.QtCore import QItemSelection, QItemSelectionModel
+    if getattr(table, "_fixing", False):
+        return
+    sm = table.selectionModel()
+    idx = sm.selectedIndexes()
+    if all(i.column() == col for i in idx):
+        return
+    rows = sorted({i.row() for i in idx})
+    sel = QItemSelection()
+    cur = table.currentIndex()
+    if cur.isValid() and cur.column() != col:        # the focus frame follows to that column
+        sm.setCurrentIndex(table.model().index(cur.row(), col), QItemSelectionModel.NoUpdate)
+    for r in rows:
+        ix = table.model().index(r, col)
+        sel.select(ix, ix)
+    table._fixing = True
+    try:
+        sm.select(sel, QItemSelectionModel.ClearAndSelect)
+    finally:
+        table._fixing = False
+    table.itemSelectionChanged.emit()
 
 
 def select_rows(view, rows):
@@ -667,6 +692,9 @@ class Main(QMainWindow):
         drop_hint = QLabel("Dropped dub files are added in name order after the current dub files; the language is read "
                            "from the first file's first audio track. Files without a matching audio track are shown in red.")
         drop_hint.setObjectName("muted"); drop_hint.setWordWrap(True)
+        # only the dub file column is highlighted: that is what moves and is removed
+        self.match.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.match.itemSelectionChanged.connect(lambda: column_only(self.match, 2))
         on_delete(self.match, self._remove_dub_files)
         on_move(self.match, self._dub_move)
         self.match.itemSelectionChanged.connect(lambda: self.dub_clear.set_selected(bool(self.match.selectedItems())))
