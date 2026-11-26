@@ -23,6 +23,20 @@ def _table():
     return names, alias
 
 
+def whisper_code(code):
+    """Whisper's language code (ISO 639-1) for an ISO 639 code; None = let Whisper detect it."""
+    c = normalize(code)
+    if not c:
+        return None
+    if c in ("zho", "cmn", "yue", "wuu", "nan", "hak", "cdo", "cjy", "hsn", "gan"):
+        return "zh"                  # Chinese varieties: one Whisper language
+    for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "iso639_3.tsv"), encoding="utf-8"):
+        f = line.rstrip("\n").split("\t")
+        if len(f) == 5 and f[0] == c:
+            return f[3] or None
+    return None
+
+
 def languages():
     """[(code, name)] sorted by name."""
     names, _ = _table()

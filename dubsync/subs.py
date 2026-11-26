@@ -101,13 +101,15 @@ def _norm(s):
         except Exception:
             _conv = opencc.OpenCC("t2s.json")   # official binding (nixpkgs)
     s = _conv.convert(s)
-    return "".join(ch for ch in s if ch.isalnum())
+    return "".join(ch for ch in s if ch.isalnum()).lower()     # lower: Latin-script dubs
 
 
 _MODELS = {}
 
 
-def transcribe(audio16k, model_size="small", model_dir=None, threads=4, progress=None, device="auto"):
+def transcribe(audio16k, model_size="small", model_dir=None, threads=4, progress=None, device="auto", fraction=None,
+               language="zh"):
+    """language: Whisper code (e.g. "zh", "en"); None detects it from the audio."""
     """Return list of (char, time_s) from Whisper word timestamps (GPU when available)."""
     from .winenv import setup_cuda_dlls
     setup_cuda_dlls()
@@ -128,13 +130,15 @@ def transcribe(audio16k, model_size="small", model_dir=None, threads=4, progress
                                  download_root=model_dir)
         _MODELS[key] = model
     model = _MODELS[key]
-    segs, info = model.transcribe(audio16k, language="zh", word_timestamps=True,
+    segs, info = model.transcribe(audio16k, language=language, word_timestamps=True,
                                   vad_filter=True, beam_size=1, condition_on_previous_text=False)
     chars = []
     total = len(audio16k) / 16000
     for seg in segs:
         if progress:
             progress(f"whisper {seg.end / total * 100:.0f}%")
+        if fraction:
+            fraction(min(1.0, seg.end / total))
         for w in seg.words or []:
             t = _norm(w.word)
             if not t:

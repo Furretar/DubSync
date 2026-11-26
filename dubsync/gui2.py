@@ -1514,7 +1514,7 @@ class Main(QMainWindow):
         from .subqa import short
         qa_bad = [k for k, d in rep.get("dubs", {}).items() if (d.get("qa") or {}).get("verdict") == "check"]
         ok = rep.get("ok") and not qa_bad
-        self.queue.setItem(i, 2, bar_cell(100, "100% · Done ✓" if ok else "100% · Done, check", None if ok else BAD))
+        self.queue.setItem(i, 2, bar_cell(100, "100% · Done ✓" if ok else "100% · Done, check"))
         parts, tips = [], []
         for k, d in rep.get("dubs", {}).items():
             v = d.get("verify", {})
@@ -1626,26 +1626,35 @@ class Main(QMainWindow):
         if old is not None and old.data(PCT) is not None and pct < old.data(PCT):
             pct = old.data(PCT)          # a sub-step message: keep the bar where it is
         self.queue.setItem(i, 2, bar_cell(pct, f"{pct}% · {step}"))
-        self.log.appendPlainText(f"[{self.rows[i]['out']}] {msg}")
+        import re as _re
+        if not _re.search(r"[1-9]\d*%$", msg):      # the log gets each step once, not every percent
+            self.log.appendPlainText(f"[{self.rows[i]['out']}] {_re.sub(r' 0%$', '', msg)}")
 
     # share of an episode each step starts at: reference decode, then per dub
     # decode -> align -> repair -> render -> whisper, then the mux
     DUB_STEPS = {"decoding": (0, "decoding"), "aligning": (10, "aligning"), "repair": (50, "repairing gaps"),
                  "rendering": (60, "rendering audio"), "whisper": (75, "checking subtitles (Whisper)")}
+    STEP_END = {"decoding": 10, "aligning": 50, "repair": 60, "rendering": 75, "whisper": 100}
 
     def _step(self, i, msg):
+        """Overall percent and step name: each step owns a share of the bar and its own
+        "NN%" (sent while it runs) moves the bar through that share."""
+        import re as _re
         lab, _, what = msg.partition(": ")
+        m = _re.search(r"(\d+)%$", what)
+        f = int(m.group(1)) / 100 if m else 0.0
         labels = self.run_dubs.get(i, [])
         if lab == "ref":
-            return 1, "decoding reference"
+            return round(3 * f), "decoding reference"
         if lab == "mux":
-            return 95, "writing mkv"
+            return 95 + round(5 * f), "writing mkv"
         if lab in labels:
             key = next((k for k in self.DUB_STEPS if what.startswith(k)), None)
             if key:
                 base, name = self.DUB_STEPS[key]
+                local = base + (self.STEP_END[key] - base) * f
                 n = len(labels); k = labels.index(lab)
-                pct = 3 + round(92 * (k + base / 100) / n)
+                pct = 3 + round(92 * (k + local / 100) / n)
                 return pct, (f"Track {k + 1}: " if n > 1 else "") + name
         if msg.startswith("extracting subtitles"):
             return 0, "extracting burned-in subtitles"

@@ -183,12 +183,17 @@ def _log(cb, msg):
         cb(msg)
 
 
-def align(ref_audio, dub_audio, progress=None, speed_candidates=None):
-    """ref_audio, dub_audio: mono float32 at ANALYSIS_SR. Returns Mapping."""
+def align(ref_audio, dub_audio, progress=None, speed_candidates=None, fraction=None):
+    """ref_audio, dub_audio: mono float32 at ANALYSIS_SR. Returns Mapping.
+    fraction(f): how far along (0..1), for a progress bar."""
     sr = ANALYSIS_SR
+    frac = fraction or (lambda f: None)
     _log(progress, "fingerprinting reference")
     fr = Fingerprint(ref_audio)
+    frac(0.05)
     cands = speed_candidates or SPEED_CANDIDATES
+    n_try = sum(1 if abs(r - 1) < 0.003 else 2 for r in cands)
+    done = 0
 
     # 1. coarse speed / pitch-mode search
     best = None
@@ -201,6 +206,8 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None):
             else:
                 fd = Fingerprint(dub_audio, hop_scale=ratio)
             td, tr = match(fr, fd)
+            done += 1
+            frac(0.05 + 0.75 * done / n_try)
             if len(td) == 0:
                 continue
             sc = _concentration(td, tr, 1.0)
@@ -221,6 +228,7 @@ def align(ref_audio, dub_audio, progress=None, speed_candidates=None):
     fine = a + np.linspace(-1e-5, 1e-5, 41)
     a = fine[int(np.argmax([_concentration(td, tr, s) for s in fine]))]
     _log(progress, f"chosen ratio {ratio:.5f} ({mode}), residual slope {a:.6f}")
+    frac(0.85)
 
     # 3. candidate offsets and segmentation
     cand = _candidate_offsets(td, tr, a)

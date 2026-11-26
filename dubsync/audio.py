@@ -58,7 +58,7 @@ def stream_start(path, stream=0):
         return 0.0
 
 
-def decode(path, sr=ANALYSIS_SR, channels=1, stream=0, cache_dir=None):
+def decode(path, sr=ANALYSIS_SR, channels=1, stream=0, cache_dir=None, progress=None):
     """Decode one audio stream to float32 (n,) or (n, channels), on the container
     clock: sample 0 is presentation time 0 (the stream's start delay is padded)."""
     cp = None
@@ -71,13 +71,21 @@ def decode(path, sr=ANALYSIS_SR, channels=1, stream=0, cache_dir=None):
            "-ac", str(channels), "-ar", str(sr), "-f", "f32le", "-"]
     # read straight into one writable buffer: capture_output + .copy() held the audio twice
     # (a 24-minute episode at 48 kHz stereo is 550 MB)
+    expect = 0
+    if progress:                     # progress(fraction): bytes read against the stream's length
+        try:
+            expect = float(probe(path)["format"]["duration"]) * sr * 4 * channels
+        except (KeyError, ValueError, subprocess.SubprocessError, OSError):
+            expect = 0
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     buf = bytearray()
     while True:
-        chunk = p.stdout.read(1 << 24)
+        chunk = p.stdout.read(1 << 22 if progress else 1 << 24)
         if not chunk:
             break
         buf += chunk
+        if expect:
+            progress(min(1.0, len(buf) / expect))
     if p.wait() != 0:
         raise subprocess.CalledProcessError(p.returncode, cmd)
     x = np.frombuffer(buf, dtype=np.float32, count=len(buf) // 4)

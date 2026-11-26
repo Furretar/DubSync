@@ -1,6 +1,7 @@
 """Build the synced dub track at full quality and mux the final MKV."""
 import json
 import os
+import re
 import subprocess
 import tempfile
 
@@ -37,7 +38,7 @@ def _fade(n, rising):
 
 
 def build_track(dub_path, mapping, ref_path=None, ref_stream=0, gap_fill="ref",
-                dub_stream=0, sr=OUT_SR, progress=None, loudness_ref=None):
+                dub_stream=0, sr=OUT_SR, progress=None, loudness_ref=None, fraction=None):
     """Synced dub audio (n, 2) float32 on the reference timeline, and an info dict.
     gap_fill: 'ref' fills uncovered stretches with the reference audio, 'silence' leaves them empty.
     loudness_ref: (path, audio_stream) whose integrated loudness the dub is normalised to
@@ -47,15 +48,22 @@ def build_track(dub_path, mapping, ref_path=None, ref_stream=0, gap_fill="ref",
         progress("decoding dub at 48 kHz")
     # several files (a reference that merges two episodes) play back to back
     paths = dub_path if isinstance(dub_path, (list, tuple)) else [dub_path]
-    dub = decode(paths[0], sr=sr, channels=2, stream=dub_stream) if len(paths) == 1 else \
-        np.concatenate([decode(p, sr=sr, channels=2, stream=dub_stream) for p in paths])
+    frac = fraction or (lambda f: None)
+    n_p = len(paths)
+    parts = [decode(p, sr=sr, channels=2, stream=dub_stream,
+                    progress=(lambda f, k=k: frac(0.5 * (k + f) / n_p)) if fraction else None)
+             for k, p in enumerate(paths)]
+    dub = parts[0] if n_p == 1 else np.concatenate(parts)
+    del parts
     y = _speed_correct(dub, mapping.speed, mapping.pitch_mode, sr)
     del dub                          # y is a new array unless the speed is exactly 1
     n_out = int(round(mapping.ref_duration * sr))
     out = np.zeros((n_out, 2), np.float32)
     cov = np.zeros(n_out, bool)
     nf = int(FADE_S * sr)
-    for s in mapping.segments:
+    n_seg = max(1, len(mapping.segments))
+    for k_seg, s in enumerate(mapping.segments):
+        frac(0.55 + 0.35 * k_seg / n_seg)
         i0 = max(0, int(round(s.ref_start * sr)))
         i1 = min(n_out, int(round(s.ref_end * sr)))
         shift = int(round(s.offset * sr))  # y[j] belongs at out[j + shift]
@@ -270,7 +278,7 @@ def _runs(mask):
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
-def encode(track, out_path, sr=OUT_SR, bitrate="160k"):
+def encode(track, out_path, sr=OUT_SR, bitrate="160k", fraction=None):
     codec = ["-c:a", "libopus", "-b:a", bitrate] if out_path.endswith((".opus", ".mka")) else \
         ["-c:a", "flac"]
     tmp = out_path + ".part" + os.path.splitext(out_path)[1]
@@ -279,6 +287,8 @@ def encode(track, out_path, sr=OUT_SR, bitrate="160k"):
     step = sr * 30
     for i in range(0, len(track), step):
         p.stdin.write(np.ascontiguousarray(track[i:i + step]).tobytes())
+        if fraction:
+            fraction(min(1.0, (i + step) / max(1, len(track))))
     p.stdin.close()
     if p.wait() != 0:
         raise RuntimeError("ffmpeg encode failed")
@@ -343,7 +353,7 @@ def mux(video_path, dub_audio_path, sub_path, out_path, style=None, **legacy):
     os.replace(out_path + ".part", out_path)
 
 
-def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn"):
+def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fraction=None):
     """Video file (all its tracks) + several dub audios + their subs -> MKV.
     audios/subs_: [(path, lang, name, default)]. Order: video, dub audios, the video's audio,
     dub subs, the video's subs. The video's audio in default_audio_lang becomes default."""
@@ -376,7 +386,19 @@ def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn"):
     cmd += flags + [video_path]
     order = ([f"{fid}:{v}" for v in vids] + a_ids + [f"{fid}:{a}" for a in auds] + s_ids + [f"{fid}:{x}" for x in vsubs])
     cmd += ["--track-order", ",".join(order)]
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8")
-    if r.returncode not in (0, 1):
-        raise RuntimeError("mkvmerge failed: " + r.stdout + r.stderr)
+    # --gui-mode prints "#GUI#progress 37%" lines: the bar follows mkvmerge itself
+    cmd = [c for c in cmd if c != "-q"]
+    cmd.insert(1, "--gui-mode")
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace")
+    msgs = []
+    for line in p.stdout:
+        m = re.match(r"#GUI#progress (\d+)%", line)
+        if m:
+            if fraction:
+                fraction(int(m.group(1)) / 100)
+        elif line.strip():
+            msgs.append(line.strip())
+    if p.wait() not in (0, 1):
+        raise RuntimeError("mkvmerge failed: " + "\n".join(msgs[-20:]))
     os.replace(out_path + ".part", out_path)
