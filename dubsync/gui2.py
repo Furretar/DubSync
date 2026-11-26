@@ -864,7 +864,10 @@ class Main(QMainWindow):
         self.timeline.setItemDelegateForColumn(1, TimelineDelegate(self.timeline))
         self.timeline.setSelectionMode(QAbstractItemView.NoSelection)
         dv.addLayout(dh); dv.addWidget(self.timeline, 1)
-        dt.addTab(dtw, "Timeline"); dt.addTab(self.log, "Log")
+        self.warnings = table(["Episode", "Track", "Why it needs a look"], stretch=(2,))
+        self.warnings.setWordWrap(True)
+        dt.addTab(dtw, "Timeline"); dt.addTab(self.warnings, "Warnings"); dt.addTab(self.log, "Log")
+        self.bottom_tabs = dt
         split = QSplitter(Qt.Vertical)
         top = QWidget(); tv = QVBoxLayout(top); tv.setContentsMargins(0, 0, 0, 0)
         tv.addWidget(card(self.out_bar, g)); tv.addWidget(self.queue, 1); tv.addLayout(act)
@@ -1584,8 +1587,39 @@ class Main(QMainWindow):
         self.queue.setItem(i, 2, done)
         self.queue.setItem(i, 3, cell(mmss(rep.get("seconds", 0))))
 
+    def fill_warnings(self):
+        """Episodes whose result needs a look, with the reasons."""
+        import re as _re
+        names = {_re.sub(r"\W+", "", d.label.lower()) or "dub": f"Track {k + 1}" for k, d in enumerate(self.p.dubs)}
+        out = []
+        for r in self.rows:
+            rep = self.report_cache.get(r["out"])
+            if not rep:
+                continue
+            for key, d in (rep.get("dubs") or {}).items():
+                q = d.get("qa") or {}
+                why = list(q.get("reasons") or [])
+                if not d.get("ok", True):
+                    v = d.get("verify") or {}
+                    if v.get("over_50ms"):
+                        why.append(f"{v['over_50ms']} stretch(es) off by more than 50 ms (max {v.get('max_ms', 0):.0f} ms)")
+                    bad = sum(1 for c in d.get("cuts") or [] if c.get("fail"))
+                    if bad:
+                        why.append(f"{bad} cut(s) between dub segments are off")
+                if why or q.get("verdict") == "check":
+                    out.append((r["out"], names.get(key, key), "; ".join(why) or "check"))
+            if rep.get("dropped"):
+                out.append((r["out"], "", f"dropped {rep['dropped'].get('dub')}: another episode"))
+        t = self.warnings
+        t.setRowCount(len(out))
+        for i, (ep, tr, why) in enumerate(out):
+            t.setItem(i, 0, cell(ep)); t.setItem(i, 1, cell(tr)); t.setItem(i, 2, cell(why, tip=why))
+        t.resizeRowsToContents()
+        self.bottom_tabs.setTabText(1, f"Warnings ({len(out)})" if out else "Warnings")
+
     def fill_timeline(self):
         import re as _re
+        self.fill_warnings()
         n = len(self.p.dubs)
         if self.tl_pick.count() != n:
             cur = max(0, self.tl_pick.currentIndex())
