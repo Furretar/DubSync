@@ -69,7 +69,10 @@ QProgressBar {{ background: {SURFACE.name()}; border: none; border-radius: 4px; 
 QProgressBar::chunk {{ background: {ACCENT.name()}; border-radius: 4px; }}
 QPlainTextEdit {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 8px; }}
 QFrame#card {{ background: {SURFACE.name()}; border: 1px solid {BORDER.name()}; border-radius: 10px; }}
-QSplitter::handle {{ background: {BG.name()}; }}
+QSplitter::handle {{ background: {SURFACE2.name()}; border-radius: 1px; }}
+QSplitter::handle:vertical {{ height: 3px; margin: 3px 0; }}
+QSplitter::handle:horizontal {{ width: 3px; margin: 0 3px; }}
+QSplitter::handle:hover {{ background: {ACCENT.name()}; }}
 """
 
 
@@ -279,9 +282,60 @@ def table(headers, stretch=()):
     t.setAlternatingRowColors(True)
     t.setShowGrid(False)
     hh = t.horizontalHeader()
-    for c in range(len(headers)):
-        hh.setSectionResizeMode(c, QHeaderView.Stretch if c in stretch else QHeaderView.ResizeToContents)
+    # every column can be dragged wider or narrower; the first rows set sensible widths
+    hh.setSectionResizeMode(QHeaderView.Interactive)
+    # the last column fills the rest only when it is the wide one; otherwise the wide column gets it
+    hh.setStretchLastSection(not stretch or len(headers) - 1 in stretch)
+    hh.setMinimumSectionSize(24)
+    t._stretch, t._fitted = tuple(stretch), False
+
+    def fit():
+        if t._fitted or t.rowCount() == 0 or not t.isVisible():
+            return                                 # widths need the table on screen
+        t._fitted = True
+        t.resizeColumnsToContents()
+        cols = [c for c in t._stretch if c < t.columnCount() - 1]
+        free = t.viewport().width() - sum(t.columnWidth(c) for c in range(t.columnCount()))
+        if cols and free > 0:                      # the wide columns share the room left
+            for c in cols:
+                t.setColumnWidth(c, t.columnWidth(c) + free // len(cols))
+        for c in range(t.columnCount() - 1):      # very long names do not push the rest away
+            t.setColumnWidth(c, min(t.columnWidth(c), max(160, t.viewport().width() // 2)))
+    def fill_width():
+        """Until the user drags a column, the wide columns take whatever room is left."""
+        if t._user_sized or not t._fitted:
+            return
+        cols = [c for c in t._stretch if c < t.columnCount()]
+        if not cols:
+            return
+        others = sum(t.columnWidth(c) for c in range(t.columnCount()) if c not in cols)
+        room = t.viewport().width() - others
+        if room > 40 * len(cols):
+            t._adjusting = True
+            for c in cols:
+                t.setColumnWidth(c, room // len(cols))
+            t._adjusting = False
+
+    def user_sized(*_):
+        if not getattr(t, "_adjusting", False) and QApplication.mouseButtons() & Qt.LeftButton:
+            t._user_sized = True
+    t._user_sized = False
+    hh.sectionResized.connect(user_sized)
+    t.model().rowsInserted.connect(lambda *a: QTimer.singleShot(0, lambda: (fit(), fill_width())))
+    t._fit_on_show = _OnShow(t, lambda: (fit(), fill_width()))
     return t
+
+
+class _OnShow(QObject):
+    def __init__(self, w, fn):
+        super().__init__(w)
+        self.fn = fn
+        w.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if ev.type() in (QEvent.Show, QEvent.Resize):
+            QTimer.singleShot(0, self.fn)
+        return False
 
 
 TOP, BOTTOM = -10 ** 9, 10 ** 9
@@ -1107,7 +1161,8 @@ class Main(QMainWindow):
         self.warnings.setWordWrap(True)
         dt.addTab(dtw, "Timeline"); dt.addTab(self.warnings, "Warnings"); dt.addTab(self.log, "Log")
         self.bottom_tabs = dt
-        split = QSplitter(Qt.Vertical)
+        split = QSplitter(Qt.Vertical); split.setChildrenCollapsible(False); split.setHandleWidth(9)
+        split.setToolTip("")
         top = QWidget(); tv = QVBoxLayout(top); tv.setContentsMargins(0, 0, 0, 0)
         crow = QHBoxLayout()
         self.cache_label = QLabel("Cache size: …"); self.cache_label.setObjectName("muted")
