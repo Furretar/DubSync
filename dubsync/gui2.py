@@ -586,6 +586,22 @@ class Worker(QThread):
             mgr.shutdown()
 
 
+class Bg(QThread):
+    """Runs fn() off the UI thread; done(result) arrives on the UI thread."""
+    done = Signal(object)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            res = self.fn()
+        except Exception as ex:          # shown, never lost silently
+            res = ex
+        self.done.emit(res)
+
+
 class ProbeWorker(QThread):
     """Reads the audio tracks of dub files in the background (ffprobe)."""
     probed = Signal(str, list)
@@ -612,6 +628,7 @@ class Main(QMainWindow):
         self.track_cache, self.probing, self.probe_workers = {}, set(), []
         self.run_dubs = {}
         self.sizes, self.queue_dirty = {}, False
+        self.report_cache, self.bg_threads, self.busy, self.gen = {}, [], {}, 0
         self._match_timer = QTimer(self); self._match_timer.setSingleShot(True)
         self._match_timer.timeout.connect(lambda: self.fill_match())
 
@@ -620,7 +637,8 @@ class Main(QMainWindow):
         # header
         head = QHBoxLayout()
         title = QLabel("DubSync"); title.setObjectName("title")
-        head.addWidget(title); head.addStretch(1)
+        self.busy_label = QLabel(""); self.busy_label.setObjectName("muted")
+        head.addWidget(title); head.addSpacing(16); head.addWidget(self.busy_label); head.addStretch(1)
         v.addLayout(head)
 
         self.tabs = QTabWidget()
@@ -815,18 +833,24 @@ class Main(QMainWindow):
 
     def scan_checks(self):
         import glob as _glob
-        root = self.chk_bar.text()
-        items = []
-        for rp in sorted(_glob.glob(os.path.join(root, "**", "report.json"), recursive=True)):
-            try:
-                rep = json.load(open(rp, encoding="utf-8"))
-            except (ValueError, OSError):
-                continue
-            for k, d in rep.get("dubs", {}).items():
-                q = d.get("qa")
-                if q is None or (q.get("verdict") != "check" and not self.chk_all.isChecked()):
+        root, show_all = self.chk_bar.text(), self.chk_all.isChecked()
+
+        def work():
+            items = []
+            for rp in sorted(_glob.glob(os.path.join(root, "**", "report.json"), recursive=True)):
+                try:
+                    rep = json.load(open(rp, encoding="utf-8"))
+                except (ValueError, OSError):
                     continue
-                items.append((rep, k, q))
+                for k, d in rep.get("dubs", {}).items():
+                    q = d.get("qa")
+                    if q is None or (q.get("verdict") != "check" and not show_all):
+                        continue
+                    items.append((rep, k, q))
+            return items
+        self.bg("check", "Reading reports", work, self._checks_ready)
+
+    def _checks_ready(self, items):
         self.chk_reports = items
         t = self.chk_table
         t.setRowCount(len(items))
@@ -888,7 +912,7 @@ class Main(QMainWindow):
         if k == "folder":
             d.overrides = {}                     # a new folder brings back removed files
         if k == "folder" and v and not d.lang:
-            self._language_from_files(d.files())
+            self.bg(("files", id(d)), "Reading files", d.files, self._language_from_files)
         if k == "name":
             self._load_dub(self.dub_pick.currentIndex())
         self._save()
@@ -951,20 +975,30 @@ class Main(QMainWindow):
             self.lang.setText(self.cur_dub().lang if self.cur_dub() else "")
 
     def _language_from_files(self, files):
-        for f in files:
-            if os.path.isfile(f) and f.lower().endswith((".mkv", ".mp4", ".avi", ".m4v", ".ts", ".webm", ".mka",
-                                                          ".m4a", ".aac", ".opus", ".flac", ".wav", ".ac3", ".mp3")):
-                code = first_audio_language(f)
-                if code:
-                    self._set_language(code)
-                return
+        """The first media file's first audio language, read in the background."""
+        d = self.cur_dub()
+        f = next((f for f in files if f.lower().endswith((".mkv", ".mp4", ".avi", ".m4v", ".ts", ".webm", ".mka",
+                  ".m4a", ".aac", ".opus", ".flac", ".wav", ".ac3", ".mp3")) and os.path.isfile(f)), None)
+        if d is None or f is None:
+            return
+
+        def apply(code):
+            if code and d in self.p.dubs:
+                k = self.p.dubs.index(d)
+                if k != self.dub_pick.currentIndex():
+                    d.lang = lang_code(code); self._save(); return
+                self._set_language(code)
+        self.bg(("lang", id(d)), "Reading the audio language", lambda: first_audio_language(f), apply)
 
     def _ref_dropped(self, paths):
         """Dropped reference files (or a folder's) go after the current list, in name order."""
         if self._busy():
             return
-        have = set(self.p.ref_files())
-        new = [f for f in media_in(paths) if f not in have]
+        self.bg("drop-ref", "Adding files", lambda: media_in(paths), self._ref_files_in)
+
+    def _ref_files_in(self, files):
+        have = {r["ref"] for r in self.rows}
+        new = [f for f in files if f not in have]
         self.p.ref_skip = [f for f in self.p.ref_skip if f not in new]
         self.p.ref_added += [f for f in new if f not in self.p.ref_added]
         self.refresh_all()
@@ -975,17 +1009,23 @@ class Main(QMainWindow):
         d = self.cur_dub()
         if d is None or self._busy():
             return
+        self.bg("drop-dub", "Adding files", lambda: media_in(paths), lambda files: self._dub_files_in(d, files))
+
+    def _dub_files_in(self, d, files):
+        if d is not self.cur_dub():
+            return
         col = [r["dubs"].get(d.label) or [] for r in self.rows]
         have = {f for fs in col for f in fs}
-        new = [f for f in media_in(paths) if f not in have]
+        new = [f for f in files if f not in have]
         if not new:
             return
         self._language_from_files(new)
         start = max((i + 1 for i, fs in enumerate(col) if fs), default=0)
         for r, f in zip(self.rows[start:], new):
             d.overrides[r["ref"]] = [f]
+            r["dubs"][d.label] = [f]
         left = len(new) - len(self.rows[start:])
-        self._save(); self.refresh_all()
+        self._rows_edited()
         if left > 0:
             QMessageBox.information(self, "DubSync", f"{left} dropped file(s) were left out: there are no more "
                                     "reference episodes after the current dub files.")
@@ -998,7 +1038,9 @@ class Main(QMainWindow):
 
     def _subs_dropped(self, paths):
         """Subtitle files or folders dropped on the subtitle tab go into the file list."""
-        files = media_in(paths, SUB_EXT)
+        self.bg("drop-sub", "Adding files", lambda: media_in(paths, SUB_EXT), self._sub_files_in)
+
+    def _sub_files_in(self, files):
         if not files:
             return
         k = [m[0] for m in SUB_MODES].index("folder")
@@ -1078,10 +1120,7 @@ class Main(QMainWindow):
     def _sub_add_folder(self):
         d = QFileDialog.getExistingDirectory(self, "Subtitle folder")
         if d:
-            for f in sorted(os.listdir(d)):
-                if f.lower().endswith(SUB_EXT):
-                    self.sub_right.add_path(os.path.join(d, f))
-            self._sub_files_changed()
+            self.bg("drop-sub", "Adding files", lambda: media_in([d], SUB_EXT), self._sub_files_in)
 
     def _sub_move(self, step):
         paths, rows = move_block(self.sub_right.paths(), [self.sub_right.row(it) for it in self.sub_right.selectedItems()], step)
@@ -1176,12 +1215,59 @@ class Main(QMainWindow):
         self._save(); self.fill_queue()
 
     # ---------------- pairing / tables
+    # -------- background work: the window never waits on the disk or ffprobe
+    def bg(self, key, label, fn, cb):
+        """Run fn() in a thread and cb(result) on the UI thread; the header shows label meanwhile."""
+        th = Bg(fn)
+        self.busy[key] = label; self._show_busy()
+
+        def done(res):
+            self.busy.pop(key, None); self._show_busy()
+            if isinstance(res, Exception):
+                self.busy_label.setText(f"Error: {res}")
+                return
+            cb(res)
+        th.done.connect(done)
+        th.finished.connect(lambda: self.bg_threads.remove(th) if th in self.bg_threads else None)
+        self.bg_threads.append(th)
+        th.start()
+
+    def _show_busy(self):
+        self.busy_label.setText(" · ".join(dict.fromkeys(self.busy.values())) + ("…" if self.busy else ""))
+
     def refresh_all(self):
+        """Rescan the folders and reports in the background; the tables fill when it is done
+        (a newer refresh wins over an older one still running)."""
+        import copy
         self._save()
-        self.rows = self.p.rows()
+        self.gen += 1
+        gen, p = self.gen, copy.deepcopy(self.p)
+
+        def work():
+            rows = p.rows()
+            sizes, reports = {}, {}
+            for r in rows:
+                try:
+                    sizes[r["ref"]] = os.path.getsize(r["ref"])
+                except OSError:
+                    sizes[r["ref"]] = 0
+                reports[r["out"]] = self._report_for(r)
+            return rows, sizes, reports
+
+        self.bg(("rows", gen), "Reading files", work, lambda res: self._rows_ready(gen, res))
+
+    def _rows_ready(self, gen, res):
+        if gen != self.gen:
+            return
+        self.rows, sizes, reports = res
+        self.sizes.update(sizes); self.report_cache.update(reports)
         self.fill_ref(); self.fill_match(); self.fill_queue()
         if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
             self._fill_sub_lists()
+
+    def _rows_edited(self):
+        """self.rows was changed in place (no disk): redraw what shows it."""
+        self._save(); self.fill_ref(); self.fill_match(); self._after_rows_changed()
 
     def fill_ref(self):
         refs = [r["ref"] for r in self.rows]
@@ -1268,9 +1354,10 @@ class Main(QMainWindow):
         """Reference episodes removed from the project (re-choosing the folder brings them back)."""
         if not rows or self._busy():
             return
-        refs = self.p.ref_files()
-        self.p.ref_skip += [refs[i] for i in rows if i < len(refs)]
-        self.refresh_all()
+        gone = {self.rows[i]["ref"] for i in rows if i < len(self.rows)}
+        self.p.ref_skip += sorted(gone)
+        self.rows = [r for r in self.rows if r["ref"] not in gone]
+        self._rows_edited()
 
     def _remove_dub_files(self):
         """The selected episodes' dub files are left out (re-choosing the folder brings them back)."""
@@ -1280,7 +1367,8 @@ class Main(QMainWindow):
             return
         for i in rows:
             d.overrides[self.rows[i]["ref"]] = []
-        self.refresh_all()
+            self.rows[i]["dubs"][d.label] = []
+        self._rows_edited()
 
     def _remove_checks(self):
         rows = self._sel_rows(self.chk_table)
@@ -1299,7 +1387,7 @@ class Main(QMainWindow):
             self.queue.setItem(i, 0, chk)
             self.queue.setItem(i, 1, cell(r["out"]))
             have = sum(1 for v in r["dubs"].values() if v)
-            rep = self._report_for(r)
+            rep = self.report_cache.get(r["out"])
             if rep:
                 self.reports[i] = rep
                 self._show_status(i, rep)
@@ -1307,7 +1395,8 @@ class Main(QMainWindow):
                 self.queue.setItem(i, 2, cell("ready" if have else "no dub", MUTED))
                 self.queue.setItem(i, 3, cell(f"{have} of {len(r['dubs'])} dubs paired", MUTED))
 
-    def _report_for(self, r):
+    @staticmethod
+    def _report_for(r):
         import re as _re
         wd = os.path.join(APP_DIR, "work", "projects", _re.sub(r'[\\/:*?"<>|]', "_", r["out"]))
         rp = os.path.join(wd, "report.json")
@@ -1363,11 +1452,15 @@ class Main(QMainWindow):
     def start(self):
         work_root = os.path.join(APP_DIR, "work", "projects")
         hardsub_dir = os.path.join(APP_DIR, "work", "hardsub_srt")
-        for r in self.rows:                       # tracks of files not probed yet
-            for files in r["dubs"].values():
-                for f in files:
-                    if f not in self.track_cache:
-                        self.track_cache[f] = audio_tracks(f)
+        missing = sorted({f for r in self.rows for fs in r["dubs"].values() for f in fs if f not in self.track_cache})
+        if missing:                               # tracks of files not probed yet, then start
+            self.run_b.setEnabled(False)
+
+            def got(res):
+                self.track_cache.update(res); self.run_b.setEnabled(True)
+                self.start()
+            self.bg("tracks", "Checking audio tracks", lambda: {f: audio_tracks(f) for f in missing}, got)
+            return
         jobs = self.p.jobs(self.rows, work_root, hardsub_dir, tracks_of=lambda f: self.track_cache.get(f, []))
         by_out = {j.name: j for j in jobs}
         ticked = [i for i in range(len(self.rows)) if self.queue.item(i, 0).checkState() == Qt.Checked]
@@ -1434,6 +1527,7 @@ class Main(QMainWindow):
     def on_done(self, i, rep):
         from .multi import summary
         self.reports[i] = rep
+        self.report_cache[self.rows[i]["out"]] = rep
         self._show_status(i, rep)
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
 
