@@ -90,20 +90,29 @@ class FolderBar(QWidget):
         h = QHBoxLayout(self); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(6)
         lab = QLabel(label); lab.setMinimumWidth(150)
         self.edit = QLineEdit(); self.edit.setPlaceholderText(placeholder)
-        self.edit.editingFinished.connect(lambda: self.changed.emit(self.edit.text().strip()))
+        self._last = ""
+        # only a real change counts: leaving the box (focus moves to a dialog, another tab...)
+        # used to re-send the same folder, which reset the files dropped in by hand
+        self.edit.editingFinished.connect(lambda: self._emit(self.edit.text().strip()))
         clear = QPushButton("✕"); clear.setObjectName("icon"); clear.setToolTip("Clear")
-        clear.clicked.connect(lambda: (self.edit.clear(), self.changed.emit("")))
+        clear.clicked.connect(lambda: (self.edit.clear(), self._emit("")))
         self.open_b = QPushButton("Open Directory"); self.open_b.clicked.connect(self.open_dir)
         browse = QPushButton("Browse…"); browse.clicked.connect(self.browse)
         for w in (lab, self.edit, clear, self.open_b, browse):
             h.addWidget(w)
         h.setStretch(1, 1)
 
+    def _emit(self, t):
+        if t != self._last:
+            self._last = t
+            self.changed.emit(t)
+
     def browse(self):
         d = QFileDialog.getExistingDirectory(self, "Folder", self.edit.text() or os.path.expanduser("~"))
         if d:
             self.edit.setText(d)
-            self.changed.emit(d)
+            self._last = None            # choosing a folder again rescans it
+            self._emit(d)
 
     def open_dir(self):
         w = self.where() if self.where else ""
@@ -121,6 +130,7 @@ class FolderBar(QWidget):
 
     def set(self, v):
         self.edit.setText(v or "")
+        self._last = (v or "").strip()
 
 
 class DropList(QListWidget):
@@ -626,14 +636,51 @@ class Worker(QThread):
                     elif kind == "sync":
                         self.done.emit(row, f.result()[1])
                 if self.stop:
+                    # stop now: every worker process and what it started (ffmpeg, mkvmerge) ends
                     waiting.clear()
+                    running = {row for kind, row in futs.values()}
                     for f in futs:
-                        f.cancel()               # not started yet; running ones finish
+                        f.cancel()
+                    _kill_trees([p.pid for p in (pool._processes or {}).values()])
+                    for row in sorted(running):
+                        self.failed.emit(row, "stopped")
+                    self._remove_partial([job for row, job in self.jobs if row in running])
+                    futs.clear()
+                    break
                 submit_ready()
                 self.msleep(200)
         finally:
-            pool.shutdown(wait=True, cancel_futures=True)
-            mgr.shutdown()
+            try:
+                pool.shutdown(wait=not self.stop, cancel_futures=True)
+            except Exception:
+                pass
+            try:
+                mgr.shutdown()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _remove_partial(jobs):
+        """Half-written outputs of stopped episodes."""
+        for job in jobs:
+            for name in (job.name + ".mkv.part", job.name + ".dubsync-tmp.mkv", job.name + ".dubsync-tmp.mkv.part"):
+                p = os.path.join(job.out_dir, name)
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
+
+
+def _kill_trees(pids):
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+            else:
+                os.kill(pid, 9)
+        except OSError:
+            pass
 
 
 class Bg(QThread):
@@ -1108,6 +1155,8 @@ class Main(QMainWindow):
         d = self.cur_dub()
         if d is None:
             return
+        if k == "folder" and v == d.folder and v == "":
+            return                               # nothing to change (no folder before either)
         setattr(d, k, v)
         if k == "folder":
             d.overrides = {}                     # a new folder brings back removed files
@@ -1898,7 +1947,7 @@ class Main(QMainWindow):
         if self.worker:
             self.worker.stop = True
             self.run_b.setEnabled(False)
-            self.status.setText("Stopping after the episodes already running…")
+            self.status.setText("Stopping…")
 
     def on_progress(self, i, msg):
         if i < 0:
@@ -1954,11 +2003,21 @@ class Main(QMainWindow):
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✓ {summary(rep)}")
 
     def on_failed(self, i, err):
+        if err == "stopped":
+            old = self.queue.item(i, 2)
+            pct = old.data(PCT) if old is not None and old.data(PCT) is not None else 0
+            self.queue.setItem(i, 2, bar_cell(pct, f"{pct}% · Stopped", MUTED))
+            self.log.appendPlainText(f"[{self.rows[i]['out']}] stopped")
+            return
         self.queue.setItem(i, 2, bar_cell(100, "Failed", BAD))
         self.log.appendPlainText(f"[{self.rows[i]['out']}] ✗ {err}")
 
     def on_finished(self):
         self.update_cache_size()
+        for i in range(self.queue.rowCount()):             # queued but never started
+            it = self.queue.item(i, 2)
+            if it is not None and it.text() == "Queued":
+                self.queue.setItem(i, 2, cell("ready", MUTED))
         self.run_b.setEnabled(True); self._run_label()
         self.status.setText("")
 

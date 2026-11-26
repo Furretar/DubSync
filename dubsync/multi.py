@@ -47,6 +47,13 @@ class MultiJob:
     layout: dict = None              # Manage Tracks: {"audio": [key], "subtitles": [key]} in output order
 
 
+def _dump(obj, path, **kw):
+    """Write JSON whole or not at all: a stopped run must not leave a broken file behind."""
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(obj, f, **kw)
+    os.replace(path + ".tmp", path)
+
+
 def _key(*parts):
     return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:10]
 
@@ -180,20 +187,20 @@ def _process(job, log, P, force):
             P.step(d.label, "repair", expect_s=20)
             # stretches the aligner lost although the dub has them
             mapping = repair.safe_fill(ref, dub, mapping, progress=lambda m: log(d.label, m))
-            json.dump(mapping.to_dict(), open(mp_path, "w", encoding="utf-8"), indent=1)
+            _dump(mapping.to_dict(), mp_path, indent=1)
         vr = verify.report(ref, dub, mapping)
         cuts = finecheck.report(ref, dub, mapping)
         R.update(mapping=mapping.to_dict(), verify={k: v for k, v in vr.items() if k != "curve"}, cuts=cuts,
                  ok=bool(vr.get("over_50ms", 1) == 0 and not any(c["fail"] for c in cuts)))
         mkey = _key(json.dumps(mapping.to_dict(), sort_keys=True), job.gap_fill, job.ref, "loud1")
         track = os.path.join(job.work_dir, f"dub_{d.label}_{mkey}.mka")
-        if force or not os.path.exists(track):
+        if force or not os.path.exists(track) or not os.path.exists(track + ".json"):
             P.step(d.label, "rendering", expect_s=60)
             audio, rinfo = render.build_track(d.paths, mapping, ref_path=job.ref, ref_stream=ref_stream,
                                               fraction=lambda f: P.frac(0.85 * f),
                                               gap_fill=job.gap_fill, loudness_ref=(job.ref, 0), dub_stream=d.stream)
             render.encode(audio, track, fraction=lambda f: P.frac(0.85 + 0.15 * f))
-            json.dump(rinfo, open(track + ".json", "w", encoding="utf-8"), indent=1)
+            _dump(rinfo, track + ".json", indent=1)
             del audio
         R["render"] = json.load(open(track + ".json", encoding="utf-8"))
         audios.append((track, d.lang, d.name, d.default)); a_keys.append(f"dub:{d.label}")
@@ -273,7 +280,7 @@ def _process(job, log, P, force):
         report["output"] = out
     report["ok"] = all(r["ok"] for r in report["dubs"].values()) if report["dubs"] else False
     report["seconds"] = round(time.time() - t0)
-    json.dump(report, open(os.path.join(job.work_dir, "report.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+    _dump(report, os.path.join(job.work_dir, "report.json"), indent=1, ensure_ascii=False)
     return report
 
 
