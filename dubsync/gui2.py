@@ -903,7 +903,8 @@ class Main(QMainWindow):
 
     @staticmethod
     def _track_text(k, t):
-        bits = [f"#{k + 1}", lang_name(t.get("lang")) or t.get("raw") or "no language tag"]
+        code = t.get("lang") or t.get("raw")
+        bits = [f"#{k + 1}", f"{lang_name(code)} ({code})" if lang_name(code) else code or "no language tag"]
         if t.get("title"):
             bits.append(f"“{t['title']}”")
         return " · ".join(bits)
