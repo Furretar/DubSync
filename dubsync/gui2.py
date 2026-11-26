@@ -82,16 +82,20 @@ def mmss(t):
 class FolderBar(QWidget):
     changed = Signal(str)
 
-    def __init__(self, label, placeholder="Choose a folder…"):
+    def __init__(self, label, placeholder="Choose a folder…", where=None, where_first=False):
+        """where(): the folder Open Directory shows when the box is empty (where_first: always,
+        if it gives one)."""
         super().__init__()
+        self.where, self.where_first = where, where_first
         h = QHBoxLayout(self); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(6)
         lab = QLabel(label); lab.setMinimumWidth(150)
         self.edit = QLineEdit(); self.edit.setPlaceholderText(placeholder)
         self.edit.editingFinished.connect(lambda: self.changed.emit(self.edit.text().strip()))
         clear = QPushButton("✕"); clear.setObjectName("icon"); clear.setToolTip("Clear")
         clear.clicked.connect(lambda: (self.edit.clear(), self.changed.emit("")))
+        self.open_b = QPushButton("Open Directory"); self.open_b.clicked.connect(self.open_dir)
         browse = QPushButton("Browse…"); browse.clicked.connect(self.browse)
-        for w in (lab, self.edit, clear, browse):
+        for w in (lab, self.edit, clear, self.open_b, browse):
             h.addWidget(w)
         h.setStretch(1, 1)
 
@@ -100,6 +104,17 @@ class FolderBar(QWidget):
         if d:
             self.edit.setText(d)
             self.changed.emit(d)
+
+    def open_dir(self):
+        w = self.where() if self.where else ""
+        d = (w or self.text()) if self.where_first else (self.text() or w)
+        if not d or not os.path.isdir(d):
+            QMessageBox.information(self, "DubSync", "There is no folder to open yet.")
+            return
+        if os.name == "nt":
+            os.startfile(d)  # noqa
+        else:
+            subprocess.Popen(["xdg-open", d])
 
     def text(self):
         return self.edit.text().strip()
@@ -656,7 +671,7 @@ class Main(QMainWindow):
     # ---------------- Reference video
     def _tab_reference(self):
         w = DropPage(); w.dropped.connect(self._ref_dropped); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
-        self.ref_bar = FolderBar("Reference video"); self.ref_bar.set(self.p.ref_folder)
+        self.ref_bar = FolderBar("Reference video", where=self._ref_open_dir, where_first=True); self.ref_bar.set(self.p.ref_folder)
         self.ref_bar.changed.connect(lambda t: (setattr(self.p, "ref_folder", t), setattr(self.p, "ref_skip", []), setattr(self.p, "ref_order", []),
                                                self.refresh_all()))
         hint = QLabel("The release whose video, audio and subtitles are kept; dubs are synced onto its "
@@ -681,7 +696,7 @@ class Main(QMainWindow):
         self.dub_trash.setIcon(QIcon(os.path.join(ICONS, "trash.svg"))); self.dub_trash.setToolTip("Remove this track")
         self.dub_trash.clicked.connect(lambda: self.remove_dub(self.dub_pick.currentIndex()))
         top.addWidget(self.dub_pick); top.addWidget(self.dub_trash); top.addStretch(1)
-        self.dub_bar = FolderBar("Dub audio / video")
+        self.dub_bar = FolderBar("Dub audio / video", where=self._first_dub_dir)
         self.dub_bar.changed.connect(lambda t: self._dub_set("folder", t, rescan=True))
         self.track_name = QLineEdit()
         self.track_name.setPlaceholderText("Enter a track name")
@@ -793,7 +808,8 @@ class Main(QMainWindow):
     # ---------------- Sync & Mux
     def _tab_run(self):
         w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.out_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
-        self.out_bar = FolderBar("Output folder", "Same Directory, Overwrite Reference Files"); self.out_bar.set(self.p.out_folder)
+        self.out_bar = FolderBar("Output folder", "Same Directory, Overwrite Reference Files",
+                                 where=self._first_ref_dir); self.out_bar.set(self.p.out_folder)
         self.out_bar.changed.connect(lambda t: (setattr(self.p, "out_folder", t), self._save()))
         g = QHBoxLayout()
         self.wmodel = QComboBox(); self.wmodel.addItems(["small", "medium"])
@@ -1446,6 +1462,20 @@ class Main(QMainWindow):
                 self.match.item(i, 2).setForeground(BAD)
             else:
                 self.match.setItem(i, 3, cell(" + ".join(used)))
+
+    def _first_ref_dir(self):
+        """Folder of the first reference file (the files may come from several folders)."""
+        return os.path.dirname(self.rows[0]["ref"]) if self.rows else ""
+
+    def _ref_open_dir(self):
+        """The reference folder; with files from several folders, the first file's folder."""
+        dirs = {os.path.dirname(r["ref"]) for r in self.rows}
+        return self._first_ref_dir() if len(dirs) > 1 or not self.p.ref_folder else ""
+
+    def _first_dub_dir(self):
+        d = self.cur_dub()
+        f = next((f for r in self.rows for f in (r["dubs"].get(d.label) or [])), None) if d else None
+        return os.path.dirname(f) if f else ""
 
     def _busy(self):
         if self.worker and self.worker.isRunning():
