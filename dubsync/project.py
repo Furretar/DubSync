@@ -67,6 +67,7 @@ class Project:
     ref_added: list = field(default_factory=list)   # reference files dropped in (after the folder's files)
     ref_track_edits: dict = field(default_factory=dict)  # "Modify Old Tracks": track id -> changes
     subs_to_srt: bool = False                       # every text subtitle in the output as SRT
+    track_layout: dict = field(default_factory=dict)  # Manage Tracks: {"audio"/"subtitles": [{"key", "on"}]}
 
     # -------- files
     def ref_files(self):
@@ -173,6 +174,21 @@ class Project:
             return os.path.join(hardsub_dir, os.path.splitext(os.path.basename(path))[0] + ".srt")
         return ""
 
+    @staticmethod
+    def dub_key(d):
+        return "dub:" + (re.sub(r"\W+", "", d.label.lower()) or "dub")
+
+    def output_layout(self):
+        """Enabled tracks in output order, or None (default order) when never arranged."""
+        if not self.track_layout:
+            return None
+        out = {kind: [e["key"] for e in self.track_layout.get(kind, []) if e.get("on", True)]
+               for kind in ("audio", "subtitles")}
+        for kind in out:                 # dubs added since: on, after the others
+            known = {e["key"] for e in self.track_layout.get(kind, [])}
+            out[kind] += [self.dub_key(d) for d in self.dubs if self.dub_key(d) not in known]
+        return out
+
     def sub_paths(self, d, paths, hardsub_dir, sub_map, subs_of=None):
         if d.sub_mode == "none":
             return []
@@ -211,8 +227,8 @@ class Project:
                                 sub_name=d.sub_name, save_sub=d.sub_separate))
             if dubs:
                 out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder or os.path.dirname(row["ref"]),
-                                    overwrite=not self.out_folder, track_edits=self.ref_track_edits,
-                                    to_srt=self.subs_to_srt,
+                                    overwrite=not self.out_folder, to_srt=self.subs_to_srt,
+                                    layout=self.output_layout(),
                                     work_dir=os.path.join(work_root, re.sub(r'[\\/:*?"<>|]', "_", row["out"])),
                                     gap_fill=self.gap_fill, whisper_model=self.whisper_model,
                                     use_whisper=any(d.whisper for d in self.dubs)))

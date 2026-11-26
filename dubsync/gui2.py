@@ -346,12 +346,26 @@ class ClearButton(QPushButton):
         return h
 
 
+def _shortcut(widget, seq, fn):
+    """A key for one widget. Several lists share the same keys, which Qt can report as
+    ambiguous: the list that has the focus acts either way."""
+    sc = QShortcut(QKeySequence(seq), widget, context=Qt.WidgetWithChildrenShortcut)
+
+    def run():
+        f = QApplication.focusWidget()
+        if f is widget or (f is not None and widget.isAncestorOf(f)):
+            fn()
+    sc.activated.connect(run)
+    sc.activatedAmbiguously.connect(run)
+    return sc
+
+
 def on_move(widget, fn):
     """Ctrl+Up / Ctrl+Down while the widget has focus: fn(-1) / fn(1); with Shift: to the top / bottom."""
-    QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Up), widget, lambda: fn(-1), context=Qt.WidgetWithChildrenShortcut)
-    QShortcut(QKeySequence(Qt.CTRL | Qt.Key_Down), widget, lambda: fn(1), context=Qt.WidgetWithChildrenShortcut)
-    QShortcut(QKeySequence(Qt.CTRL | Qt.SHIFT | Qt.Key_Up), widget, lambda: fn(TOP), context=Qt.WidgetWithChildrenShortcut)
-    QShortcut(QKeySequence(Qt.CTRL | Qt.SHIFT | Qt.Key_Down), widget, lambda: fn(BOTTOM), context=Qt.WidgetWithChildrenShortcut)
+    _shortcut(widget, Qt.CTRL | Qt.Key_Up, lambda: fn(-1))
+    _shortcut(widget, Qt.CTRL | Qt.Key_Down, lambda: fn(1))
+    _shortcut(widget, Qt.CTRL | Qt.SHIFT | Qt.Key_Up, lambda: fn(TOP))
+    _shortcut(widget, Qt.CTRL | Qt.SHIFT | Qt.Key_Down, lambda: fn(BOTTOM))
 
 
 def column_only(table, col):
@@ -391,7 +405,7 @@ def select_rows(view, rows):
 def on_delete(widget, fn):
     """Delete or Backspace while the widget has focus calls fn (removes the selected rows)."""
     for key in (Qt.Key_Delete, Qt.Key_Backspace):
-        QShortcut(QKeySequence(key), widget, fn, context=Qt.WidgetWithChildrenShortcut)
+        _shortcut(widget, key, fn)
 
 
 def cell(text, color=None, tip=None):
@@ -694,107 +708,6 @@ class MultiCheck(QObject):
         return False
 
 
-class TracksDialog(QDialog):
-    """Modify Old Tracks (like MKV Muxing Batch GUI): the tracks of the first file, to keep or
-    drop and to rename / relabel; the changes apply by track number to every file.
-    mode "ref": Keep / Default / Forced per track. mode "dub": Use picks the dub's audio track and
-    its subtitle track (one of each)."""
-
-    def __init__(self, parent, title, tracks, mode, edits=None, use=None):
-        super().__init__(parent)
-        self.setWindowTitle(title); self.resize(980, 460)
-        self.tracks, self.mode = tracks, mode
-        edits = edits or {}
-        cols = (["Keep"] if mode == "ref" else ["Use"]) + ["#", "Type", "Codec", "Language", "Name"] + \
-            (["Default", "Forced"] if mode == "ref" else [])
-        t = self.t = table(cols, stretch=(5,))
-        t.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
-        t.setItemDelegate(NoFocusDelegate(t))         # whole rows, no cell frame
-        t.setRowCount(len(tracks))
-        for i, tr in enumerate(tracks):
-            e = edits.get(str(tr["id"])) or {}
-            pr = tr["properties"]
-            chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            on = e.get("keep", True) if mode == "ref" else (use or {}).get(tr["type"]) == tr["id"]
-            chk.setCheckState(Qt.Checked if on else Qt.Unchecked)
-            if mode == "dub" and tr["type"] == "video":
-                chk.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            t.setItem(i, 0, chk)
-            for c, txt in ((1, str(tr["id"])), (2, tr["type"]), (3, tr["codec"])):
-                it = QTableWidgetItem(txt); it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable); t.setItem(i, c, it)
-            t.setItem(i, 4, QTableWidgetItem(e.get("lang") or pr.get("language") or "und"))
-            t.setItem(i, 5, QTableWidgetItem(e["name"] if e.get("name") is not None else pr.get("track_name") or ""))
-            if mode == "ref":
-                for c, key, orig in ((6, "default", pr.get("default_track")), (7, "forced", pr.get("forced_track"))):
-                    it = QTableWidgetItem(); it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    val = e.get(key) if e.get(key) is not None else bool(orig)
-                    it.setCheckState(Qt.Checked if val else Qt.Unchecked); t.setItem(i, c, it)
-        if mode == "dub":                    # one audio and one subtitle track at most
-            t.itemChanged.connect(self._only_one)
-        else:                                # tick Keep / Default / Forced on several rows at once
-            self._multi = MultiCheck(t, (0, 6, 7))
-        hint = QLabel("Applies to every file by track number. Language: an ISO 639 code." if mode == "ref" else
-                      "Use: the dub's audio track and its subtitle track (synced into the output). "
-                      "Language and name are those of the output tracks.")
-        hint.setObjectName("muted"); hint.setWordWrap(True)
-        bb = QHBoxLayout(); bb.addStretch(1)
-        reset = QPushButton("Reset"); reset.clicked.connect(self._reset)
-        ok = QPushButton("OK"); ok.setObjectName("primary"); ok.clicked.connect(self.accept)
-        cancel = QPushButton("Cancel"); cancel.clicked.connect(self.reject)
-        if mode == "ref":
-            bb.insertWidget(0, reset)
-        bb.addWidget(cancel); bb.addWidget(ok)
-        v = QVBoxLayout(self); v.addWidget(hint); v.addWidget(t, 1); v.addLayout(bb)
-        self.reset_all = False
-
-    def _only_one(self, it):
-        if it.column() != 0 or it.checkState() != Qt.Checked:
-            return
-        kind = self.tracks[it.row()]["type"]
-        self.t.blockSignals(True)
-        for i, tr in enumerate(self.tracks):
-            if i != it.row() and tr["type"] == kind:
-                self.t.item(i, 0).setCheckState(Qt.Unchecked)
-        self.t.blockSignals(False)
-
-    def _reset(self):
-        self.reset_all = True
-        self.accept()
-
-    def edits(self):
-        """ref mode: {id: changes} (only what differs from the file)."""
-        if self.reset_all:
-            return {}
-        out = {}
-        for i, tr in enumerate(self.tracks):
-            pr, t = tr["properties"], self.t
-            e = {}
-            if t.item(i, 0).checkState() != Qt.Checked:
-                e["keep"] = False
-            lang = t.item(i, 4).text().strip()
-            if lang and lang != (pr.get("language") or "und"):
-                e["lang"] = lang_code(lang) or lang
-            name = t.item(i, 5).text()
-            if name != (pr.get("track_name") or ""):
-                e["name"] = name
-            for c, key, orig in ((6, "default", pr.get("default_track")), (7, "forced", pr.get("forced_track"))):
-                val = t.item(i, c).checkState() == Qt.Checked
-                if val != bool(orig):
-                    e[key] = val
-            if e:
-                e["type"] = tr["type"]; out[str(tr["id"])] = e
-        return out
-
-    def used(self):
-        """dub mode: {type: (index among tracks of that type, language, name)} for the ticked rows."""
-        out, count = {}, {}
-        for i, tr in enumerate(self.tracks):
-            k = count.get(tr["type"], 0); count[tr["type"]] = k + 1
-            if self.t.item(i, 0).checkState() == Qt.Checked:
-                out[tr["type"]] = (k, self.t.item(i, 4).text().strip(), self.t.item(i, 5).text())
-        return out
-
-
 def mkv_tracks(path):
     r = subprocess.run(["mkvmerge", "-J", path], capture_output=True, text=True, encoding="utf-8", errors="replace")
     return (json.loads(r.stdout or "{}").get("tracks") or []) if r.returncode in (0, 1) else []
@@ -833,8 +746,10 @@ class Main(QMainWindow):
         self.tabs.addTab(self._tab_reference(), "Reference Video")
         self.tabs.addTab(self._tab_dubs(), "Dub Video/Audio")
         self.tabs.addTab(self._tab_subs(), "Subtitles")
+        self.tabs.addTab(self._tab_tracks(), "Manage Tracks")
         self.tabs.addTab(self._tab_run(), "Sync && Mux")
-        self.tabs.currentChanged.connect(lambda i: self._show_queue() if i == 3 else None)
+        self.tabs.currentChanged.connect(lambda i: self._show_queue() if self.tabs.widget(i) is self.run_page else
+                                         (self.load_tracks() if self.tabs.widget(i) is self.tracks_page else None))
         v.addWidget(self.tabs, 1)
         self._load_dub(0)
         self.refresh_all()
@@ -847,8 +762,6 @@ class Main(QMainWindow):
                                                self.refresh_all()))
         hint = QLabel("The release whose video, audio and subtitles are kept; dubs are synced onto its "
                       "timeline."); hint.setObjectName("muted"); hint.setWordWrap(True)
-        mod = QPushButton("Modify Old Tracks"); mod.clicked.connect(self._modify_ref_tracks)
-        mrow = QHBoxLayout(); mrow.addWidget(mod); mrow.addStretch(1); v.addLayout(mrow)
         self.ref_table = table(["Episode", "File", "Size"], stretch=(1,))
         on_move(self.ref_table, self._ref_move)
         on_delete(self.ref_table, lambda: self._remove_refs(self._sel_rows(self.ref_table)))
@@ -868,8 +781,6 @@ class Main(QMainWindow):
         self.dub_trash = QPushButton(); self.dub_trash.setObjectName("icon")
         self.dub_trash.setIcon(QIcon(os.path.join(ICONS, "trash.svg"))); self.dub_trash.setToolTip("Remove this track")
         self.dub_trash.clicked.connect(lambda: self.remove_dub(self.dub_pick.currentIndex()))
-        mod = QPushButton("Modify Old Tracks"); mod.clicked.connect(self._modify_dub_tracks)
-        top.addWidget(mod); top.addSpacing(8)
         top.addWidget(self.dub_pick); top.addWidget(self.dub_trash); top.addStretch(1)
         self.dub_bar = FolderBar("Dub audio / video", where=self._first_dub_dir)
         self.dub_bar.changed.connect(lambda t: self._dub_set("folder", t, rescan=True))
@@ -991,9 +902,124 @@ class Main(QMainWindow):
         v.addStretch(0)      # keeps the settings at the top while the file lists are hidden
         return w
 
+    # ---------------- Manage Tracks: every output track, in output order
+    def _tab_tracks(self):
+        w = self.tracks_page = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        hint = QLabel("The output's audio and subtitle tracks: the reference's own and the dubs'. Only ticked "
+                      "tracks are written, in this order. Reference tracks are matched by track number in "
+                      "every file (as listed for the first one).")
+        hint.setObjectName("muted"); hint.setWordWrap(True)
+        v.addWidget(card(hint))
+        h = QHBoxLayout()
+        self.trk = {}
+        for kind, title in (("audio", "Audio"), ("subtitles", "Subtitles")):
+            col = QVBoxLayout()
+            lab = QLabel(title); lab.setStyleSheet("font-weight: 600;")
+            t = table(["", "Source", "Track"], stretch=(2,))
+            t.setItemDelegate(NoFocusDelegate(t))
+            btns = [icon_button("move-top.svg", "Move to the top (Ctrl+Shift+Up)", lambda _=0, k=kind: self._trk_move(k, TOP)),
+                    icon_button("move-up.svg", "Move up (Ctrl+Up)", lambda _=0, k=kind: self._trk_move(k, -1)),
+                    icon_button("move-down.svg", "Move down (Ctrl+Down)", lambda _=0, k=kind: self._trk_move(k, 1)),
+                    icon_button("move-bottom.svg", "Move to the bottom (Ctrl+Shift+Down)", lambda _=0, k=kind: self._trk_move(k, BOTTOM))]
+            bar = QWidget(); bl = QHBoxLayout(bar); bl.setContentsMargins(0, 0, 0, 0); bl.setSpacing(2)
+            for b_ in btns:
+                bl.addWidget(b_); b_.setVisible(False)
+            bl.addStretch(1); bar.setFixedHeight(btns[0].sizeHint().height())
+            t.itemSelectionChanged.connect(lambda t=t, btns=btns: [b_.setVisible(bool(t.selectedItems())) for b_ in btns])
+            t.itemChanged.connect(lambda it, k=kind: self._trk_ticked(k) if it.column() == 0 else None)
+            on_move(t, lambda step, k=kind: self._trk_move(k, step))
+            self.trk[kind] = {"table": t, "multi": MultiCheck(t, (0,), after=lambda k=kind: self._trk_ticked(k))}
+            col.addWidget(lab); col.addWidget(bar); col.addWidget(t, 1)
+            h.addLayout(col, 1)
+        v.addLayout(h, 1)
+        self.ref_tracks, self.ref_tracks_of = [], None
+        return w
+
+    def load_tracks(self):
+        """The first reference file's tracks (read in the background), then the lists."""
+        f = self.rows[0]["ref"] if self.rows else None
+        if f == self.ref_tracks_of:
+            return self.fill_tracks()
+
+        def got(tracks):
+            self.ref_tracks, self.ref_tracks_of = tracks, f
+            self.fill_tracks()
+        self.bg("tracks-ref", "Reading tracks", (lambda: mkv_tracks(f)) if f else (lambda: []), got)
+
+    def _trk_entries(self, kind):
+        """[(key, source, text)] available now: the dubs', then the reference's."""
+        out = []
+        for k, d in enumerate(self.p.dubs):
+            if kind == "audio":
+                out.append((Project.dub_key(d), f"Dub · Track {k + 1}",
+                            " · ".join(x for x in (f"{lang_name(d.lang)} ({d.lang})" if d.lang else "",
+                                                   d.name or "name of the dub's track") if x)))
+            elif d.sub_mode != "none":
+                out.append((Project.dub_key(d), f"Dub · Track {k + 1}",
+                            " · ".join(x for x in (d.sub_name, "subtitles") if x)))
+        for t in self.ref_tracks:
+            if t["type"] == kind:
+                pr = t["properties"]
+                out.append((f"ref:{t['id']}", f"Reference #{t['id']}",
+                            " · ".join(x for x in (pr.get("language") or "und", pr.get("track_name") or "", t["codec"]) if x)))
+        return out
+
+    def _trk_list(self, kind):
+        """Saved order merged with what is there now: [{"key", "on", "source", "text"}],
+        enabled first. New tracks are enabled, after the enabled ones."""
+        avail = {k: (src, txt) for k, src, txt in self._trk_entries(kind)}
+        saved = [e for e in self.p.track_layout.get(kind, []) if e["key"] in avail]
+        known = {e["key"] for e in saved}
+        new = [{"key": k, "on": True} for k, _, _ in self._trk_entries(kind) if k not in known]
+        lst = [e for e in saved if e.get("on", True)] + new + [e for e in saved if not e.get("on", True)]
+        return [dict(e, source=avail[e["key"]][0], text=avail[e["key"]][1]) for e in lst]
+
+    def fill_tracks(self, keep_sel=None):
+        if not hasattr(self, "trk"):
+            return
+        for kind, box in self.trk.items():
+            t = box["table"]
+            lst = self._trk_list(kind)
+            box["list"] = lst
+            t.blockSignals(True)
+            t.setRowCount(len(lst))
+            for i, e in enumerate(lst):
+                chk = QTableWidgetItem(); chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                chk.setCheckState(Qt.Checked if e["on"] else Qt.Unchecked); t.setItem(i, 0, chk)
+                t.setItem(i, 1, cell(e["source"], None if e["on"] else MUTED))
+                t.setItem(i, 2, cell(e["text"], None if e["on"] else MUTED, e["key"]))
+            t.blockSignals(False)
+            if keep_sel and kind in keep_sel:
+                select_rows(t, [i for i, e in enumerate(lst) if e["key"] in keep_sel[kind]])
+
+    def _trk_store(self, kind, lst):
+        """Save the order (enabled first) and redraw, keeping the selection."""
+        t = self.trk[kind]["table"]
+        sel = {lst[i]["key"] for i in self._sel_rows(t) if i < len(lst)}
+        lst = [e for e in lst if e["on"]] + [e for e in lst if not e["on"]]
+        for k in ("audio", "subtitles"):                 # both lists are saved once arranged
+            if k not in self.p.track_layout:
+                self.p.track_layout[k] = [{"key": e["key"], "on": e["on"]} for e in self.trk[k].get("list", [])]
+        self.p.track_layout[kind] = [{"key": e["key"], "on": e["on"]} for e in lst]
+        self._save()
+        self.fill_tracks(keep_sel={kind: sel})
+
+    def _trk_ticked(self, kind):
+        t, lst = self.trk[kind]["table"], self.trk[kind].get("list", [])
+        for i, e in enumerate(lst):
+            e["on"] = t.item(i, 0).checkState() == Qt.Checked
+        self._trk_store(kind, lst)
+
+    def _trk_move(self, kind, step):
+        t, lst = self.trk[kind]["table"], self.trk[kind].get("list", [])
+        new, rows = move_block(lst, self._sel_rows(t), step)
+        sel = {new[r]["key"] for r in rows}
+        self._trk_store(kind, new)
+        select_rows(t, [i for i, e in enumerate(self.trk[kind]["list"]) if e["key"] in sel])
+
     # ---------------- Sync & Mux
     def _tab_run(self):
-        w = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.out_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
+        w = self.run_page = DropPage(); w.dropped.connect(lambda ps: self._folder_dropped(ps, self.out_bar)); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         self.out_bar = FolderBar("Output folder", "Same Directory, Overwrite Reference Files",
                                  where=self._first_ref_dir); self.out_bar.set(self.p.out_folder)
         self.out_bar.changed.connect(lambda t: (setattr(self.p, "out_folder", t), self._save()))
@@ -1511,6 +1537,8 @@ class Main(QMainWindow):
         self.rows, sizes, reports = res
         self.sizes.update(sizes); self.report_cache.update(reports)
         self.fill_ref(); self.fill_match(); self.fill_queue(); self._rows_edited_subs()
+        if self.tabs.currentWidget() is getattr(self, "tracks_page", None):
+            self.load_tracks()
         if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
             self._fill_sub_lists()
 
@@ -1541,7 +1569,7 @@ class Main(QMainWindow):
         """Queue and subtitle lists follow the new order; the queue (it reads every
         report) is redrawn when its tab is shown."""
         self.queue_dirty = True
-        if self.tabs.currentIndex() == 3:
+        if self.tabs.currentWidget() is self.run_page:
             self._show_queue()
         if hasattr(self, "sub_panel") and SUB_MODES[self.sub_mode.currentIndex()][0] == "folder":
             self._fill_sub_lists()
@@ -1597,61 +1625,6 @@ class Main(QMainWindow):
                 self.match.item(i, 2).setForeground(BAD)
             else:
                 self.match.setItem(i, 3, cell(" + ".join(used)))
-
-    def _modify_ref_tracks(self):
-        if not self.rows:
-            QMessageBox.information(self, "DubSync", "Add reference files first."); return
-        f = self.rows[0]["ref"]
-
-        def show(tracks):
-            if not tracks:
-                QMessageBox.warning(self, "DubSync", f"Could not read the tracks of {os.path.basename(f)}."); return
-            dlg = TracksDialog(self, f"Modify Old Tracks — {os.path.basename(f)}", tracks, "ref", self.p.ref_track_edits)
-            if dlg.exec() == QDialog.Accepted:
-                self.p.ref_track_edits = dlg.edits(); self._save()
-        self.bg("tracks-ref", "Reading tracks", lambda: mkv_tracks(f), show)
-
-    def _modify_dub_tracks(self):
-        d = self.cur_dub()
-        f = next((x for r in self.rows for x in (r["dubs"].get(d.label) or [])), None) if d else None
-        if not f:
-            QMessageBox.information(self, "DubSync", "Add dub files first."); return
-
-        def show(tracks):
-            if not tracks:
-                QMessageBox.warning(self, "DubSync", f"Could not read the tracks of {os.path.basename(f)}."); return
-            auds = [t for t in tracks if t["type"] == "audio"]
-            sbs = [t for t in tracks if t["type"] == "subtitles"]
-            use = {}
-            if d.audio_mode == "track" and d.stream < len(auds):
-                use["audio"] = auds[d.stream]["id"]
-            elif d.lang:
-                use["audio"] = next((t["id"] for t in auds if lang_code(t["properties"].get("language")) == d.lang), None)
-            if d.sub_mode == "embedded":
-                if d.sub_select == "track" and d.sub_stream < len(sbs):
-                    use["subtitles"] = sbs[d.sub_stream]["id"]
-                elif d.sub_lang:
-                    use["subtitles"] = next((t["id"] for t in sbs if lang_code(t["properties"].get("language")) == d.sub_lang), None)
-            dlg = TracksDialog(self, f"Modify Old Tracks — {os.path.basename(f)}", tracks, "dub", use=use)
-            if dlg.exec() != QDialog.Accepted:
-                return
-            u = dlg.used()
-            if "audio" in u:
-                k, lang, name = u["audio"]
-                d.audio_mode, d.stream = "track", k
-                if lang_code(lang):
-                    d.lang = lang_code(lang)
-                d.name = name
-            if "subtitles" in u:
-                k, lang, name = u["subtitles"]
-                d.sub_mode, d.sub_select, d.sub_stream = "embedded", "track", k
-                if lang_code(lang):
-                    d.sub_lang = lang_code(lang)
-                d.sub_name = name
-            elif d.sub_mode == "embedded":
-                d.sub_mode = "none"
-            self._save(); self._load_dub(self.dub_pick.currentIndex()); self.fill_match()
-        self.bg("tracks-dub", "Reading tracks", lambda: mkv_tracks(f), show)
 
     # -------- cache: the work folder of the GUI's runs
     def _cache_root(self):

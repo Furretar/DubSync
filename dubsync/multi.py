@@ -44,6 +44,7 @@ class MultiJob:
     overwrite: bool = False          # replace the reference file with the result (out_dir = its folder)
     track_edits: dict = field(default_factory=dict)   # the reference's own tracks ("Modify Old Tracks")
     to_srt: bool = False             # every text subtitle in the output as SRT
+    layout: dict = None              # Manage Tracks: {"audio": [key], "subtitles": [key]} in output order
 
 
 def _key(*parts):
@@ -159,7 +160,7 @@ def _process(job, log, P, force):
     P.step("ref", "decoding")
     ref = decode(job.ref, stream=ref_stream, cache_dir=cache, progress=P.frac)
     report = {"name": job.name, "ref": job.ref, "dubs": {}}
-    audios, subtracks = [], []
+    audios, subtracks, a_keys, s_keys = [], [], [], []
     heard = {}                       # dub label -> its transcript text (cross-dub check)
     for d in job.dubs:
         R = {"paths": d.paths}
@@ -195,7 +196,7 @@ def _process(job, log, P, force):
             json.dump(rinfo, open(track + ".json", "w", encoding="utf-8"), indent=1)
             del audio
         R["render"] = json.load(open(track + ".json", encoding="utf-8"))
-        audios.append((track, d.lang, d.name, d.default))
+        audios.append((track, d.lang, d.name, d.default)); a_keys.append(f"dub:{d.label}")
         # CC subtitles: pieces shifted onto the joined dub timeline, then mapped and checked
         cues, docs = [], []
         for p, spec, st in zip(d.paths, d.sub_paths or [""] * len(d.paths), starts):
@@ -235,7 +236,7 @@ def _process(job, log, P, force):
             if d.save_sub:                   # beside the video as well (it is muxed in either way)
                 import shutil
                 shutil.copyfile(sp, os.path.join(job.out_dir, os.path.basename(sp)))
-            subtracks.append((sp, d.lang, d.sub_name, False))
+            subtracks.append((sp, d.lang, d.sub_name, False)); s_keys.append(f"dub:{d.label}")
         # stretches of the episode with no dub audio (Japanese fill instead)
         q = R.setdefault("qa", {"verdict": "no transcript"})
         q["holes"] = subqa.holes(mapping)
@@ -262,7 +263,8 @@ def _process(job, log, P, force):
             # the reference is read while muxing: write beside it, then replace it
             final, out = out, os.path.join(job.out_dir, job.name + ".dubsync-tmp.mkv")
         render.mux_multi(job.ref, audios, subtracks, out, fraction=P.frac, track_edits=job.track_edits,
-                         to_srt=job.to_srt, work_dir=job.work_dir)
+                         to_srt=job.to_srt, work_dir=job.work_dir, layout=job.layout,
+                         audio_keys=a_keys, sub_keys=s_keys)
         if job.overwrite:
             os.replace(out, final)
             if os.path.abspath(job.ref) != os.path.abspath(final):

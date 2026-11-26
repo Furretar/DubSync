@@ -359,33 +359,46 @@ def mux(video_path, dub_audio_path, sub_path, out_path, style=None, **legacy):
 
 
 def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fraction=None,
-              track_edits=None, to_srt=False, work_dir=None):
+              track_edits=None, to_srt=False, work_dir=None, layout=None, audio_keys=None, sub_keys=None):
     """Video file (its tracks) + several dub audios + their subs -> MKV.
     audios/subs_: [(path, lang, name, default)]. Order: video, dub audios, the video's audio,
     dub subs, the video's subs. The video's audio in default_audio_lang becomes default.
     track_edits: {track id: {"type", "keep", "lang", "name", "default", "forced"}} for the video
-    file's own tracks ("Modify Old Tracks"). to_srt: the video's text subtitles become SRT."""
+    file's own tracks ("Modify Old Tracks"). to_srt: the video's text subtitles become SRT.
+    layout: {"audio": [key], "subtitles": [key]} = the enabled tracks in output order ("Manage
+    Tracks"); keys "dub:<label>" (audio_keys / sub_keys name the dub entries) or "ref:<track id>"
+    of the video file; anything not listed is left out."""
     info = json.loads(subprocess.run(["mkvmerge", "-J", video_path], check=True, capture_output=True,
                                      text=True, encoding="utf-8").stdout)
     edits = {int(k): v for k, v in (track_edits or {}).items()}
     yn = lambda b: "yes" if b else "no"
+    audio_keys = audio_keys or [None] * len(audios)
+    sub_keys = sub_keys or [None] * len(subs_)
+    if layout is not None:
+        on_a, on_s = set(layout.get("audio", [])), set(layout.get("subtitles", []))
+        keep_a = [k in on_a for k in audio_keys]
+        keep_s = [k in on_s for k in sub_keys]
+        audios = [x for x, k in zip(audios, keep_a) if k]; audio_keys = [x for x, k in zip(audio_keys, keep_a) if k]
+        subs_ = [x for x, k in zip(subs_, keep_s) if k]; sub_keys = [x for x, k in zip(sub_keys, keep_s) if k]
     cmd = ["mkvmerge", "-q", "-o", out_path + ".part"]
     fid = 0
-    a_ids, s_ids = [], []
-    for path, lang, name, default in audios:
+    a_ids, s_ids, key_ids = [], [], {}
+    for (path, lang, name, default), key in zip(audios, audio_keys):
         cmd += ["--language", f"0:{lang}", "--track-name", f"0:{name}", "--default-track-flag", f"0:{yn(default)}", path]
-        a_ids.append(f"{fid}:0"); fid += 1
-    for path, lang, name, default in subs_:
+        a_ids.append(f"{fid}:0"); key_ids[("a", key)] = f"{fid}:0"; fid += 1
+    for (path, lang, name, default), key in zip(subs_, sub_keys):
         cmd += ["--language", f"0:{lang}", "--track-name", f"0:{name}", "--default-track-flag", f"0:{yn(default)}",
                 "--sub-charset", "0:UTF-8", path]
-        s_ids.append(f"{fid}:0"); fid += 1
+        s_ids.append(f"{fid}:0"); key_ids[("s", key)] = f"{fid}:0"; fid += 1
     vids, auds, vsubs, flags, chosen, drop = [], [], [], [], None, {"video": [], "audio": [], "subtitles": []}
     converted = {}                   # video sub id -> "fid:0" of its SRT copy
     for t in info["tracks"]:
         e = edits.get(t["id"]) or {}
         if e and e.get("type") not in (None, t["type"]):
             e = {}                   # another file whose track numbers differ
-        if e.get("keep") is False:
+        listed = layout is None or t["type"] == "video" or \
+            f"ref:{t['id']}" in layout.get("audio" if t["type"] == "audio" else "subtitles", [])
+        if e.get("keep") is False or not listed:
             drop[t["type"]].append(t["id"]); continue
         props = t["properties"]
         lang = e.get("lang") or props.get("language") or "und"
@@ -430,8 +443,19 @@ def mux_multi(video_path, audios, subs_, out_path, default_audio_lang="jpn", fra
         if drop[kind]:
             flags += [opt, "!" + ",".join(map(str, drop[kind]))]
     cmd += flags + [video_path]
-    order = ([f"{fid}:{v}" for v in vids] + a_ids + [f"{fid}:{a}" for a in auds] + s_ids +
-             [converted.get(x, f"{fid}:{x}") for x in vsubs])
+    if layout is None:
+        order = ([f"{fid}:{v}" for v in vids] + a_ids + [f"{fid}:{a}" for a in auds] + s_ids +
+                 [converted.get(x, f"{fid}:{x}") for x in vsubs])
+    else:                            # the order shown in Manage Tracks
+        order = [f"{fid}:{v}" for v in vids]
+        for kind, keys, ref_ids in (("a", layout.get("audio", []), auds), ("s", layout.get("subtitles", []), vsubs)):
+            for k in keys:
+                if k.startswith("ref:"):
+                    i = int(k[4:])
+                    if i in ref_ids:
+                        order.append(converted.get(i, f"{fid}:{i}"))
+                elif (kind, k) in key_ids:
+                    order.append(key_ids[(kind, k)])
     cmd += ["--track-order", ",".join(order)]
     # --gui-mode prints "#GUI#progress 37%" lines: the bar follows mkvmerge itself
     cmd = [c for c in cmd if c != "-q"]
