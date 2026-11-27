@@ -973,8 +973,10 @@ class Main(QMainWindow):
     def _tab_subs(self):
         w = DropPage(); w.dropped.connect(self._subs_dropped); v = QVBoxLayout(w); v.setContentsMargins(0, 12, 0, 0)
         top = QHBoxLayout()
-        self.sub_dub = QComboBox(); self.sub_dub.setMinimumWidth(200)
-        self.sub_dub.currentIndexChanged.connect(lambda i: self.dub_pick.setCurrentIndex(i) if i >= 0 else None)
+        self.sub_dub = TrackCombo()            # same tracks as the dub tab, "+ Add track" at the end
+        self.sub_dub.currentIndexChanged.connect(
+            lambda i: self.dub_pick.setCurrentIndex(i) if 0 <= i < self.sub_dub.n_tracks() else None)
+        self.sub_dub.addRequested.connect(lambda: (self.add_dub(), self.tabs.setCurrentIndex(2)))
         top.addWidget(self.sub_dub); top.addStretch(1)
         hint = QLabel("Each dub can carry its own CC subtitles. They follow that dub's sync and are "
                       "then checked against a Whisper transcript of the synced dub audio.")
@@ -1247,9 +1249,7 @@ class Main(QMainWindow):
         self.dub_bar.set(d.folder); self.track_name.setText(d.name); self.lang.setText(d.lang)
         self.stream.blockSignals(True); self.stream.setValue(d.stream + 1); self.stream.blockSignals(False)
         self.default.blockSignals(True); self.default.setChecked(d.default); self.default.blockSignals(False)
-        self.sub_dub.blockSignals(True); self.sub_dub.clear()
-        self.sub_dub.addItems([f"Track {k + 1}" for k in range(len(self.p.dubs))])
-        self.sub_dub.setCurrentIndex(self.dub_pick.currentIndex()); self.sub_dub.blockSignals(False)
+        self.sub_dub.set_tracks(len(self.p.dubs), self.dub_pick.currentIndex())
         self._load_sub(self.sub_dub.currentIndex())
         self.fill_match()
 
