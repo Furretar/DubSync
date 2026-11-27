@@ -978,8 +978,10 @@ class Main(QMainWindow):
             lambda i: self.dub_pick.setCurrentIndex(i) if 0 <= i < self.sub_dub.n_tracks() else None)
         self.sub_dub.addRequested.connect(lambda: (self.add_dub(), self.tabs.setCurrentIndex(2)))
         top.addWidget(self.sub_dub); top.addStretch(1)
-        hint = QLabel("Each dub can carry its own CC subtitles. They follow that dub's sync and are "
-                      "then checked against a Whisper transcript of the synced dub audio.")
+        hint = QLabel("Each track can carry its own subtitles. A track with dub audio follows that dub's "
+                      "sync and is checked against a Whisper transcript; a track with no dub audio "
+                      "(subtitles only) is taken as timed to the reference and written as it is, its "
+                      "files lined up with the episodes by number.")
         hint.setObjectName("muted"); hint.setWordWrap(True)
         g = QGridLayout(); g.setHorizontalSpacing(12)
         self.sub_mode = QComboBox(); self.sub_mode.addItems([x[1] for x in SUB_MODES])
@@ -997,11 +999,12 @@ class Main(QMainWindow):
         self.sub_lang_group = QWidget(); sg = QHBoxLayout(self.sub_lang_group); sg.setContentsMargins(0, 0, 0, 0)
         for wdg in (sub_link, self.sub_code, self.sub_lang_box):
             sg.addWidget(wdg)
+        sg.addStretch(1)
         self.sub_stream = QSpinBox(); self.sub_stream.setRange(1, 32); self.sub_stream.setPrefix("Track ")
         self.sub_stream.valueChanged.connect(lambda x: (self._sub_set("sub_stream", x - 1), self._fill_sub_embed()))
         self.sub_emb = QWidget(); eh = QHBoxLayout(self.sub_emb); eh.setContentsMargins(0, 0, 0, 0)
         self.sub_emb.setObjectName("emb"); self.sub_emb.setStyleSheet("QWidget#emb { background: transparent; }")
-        for wdg in (self.sub_sel, self.sub_lang_group, self.sub_stream):
+        for wdg in (self.sub_sel, self.sub_stream):
             eh.addWidget(wdg)
         eh.addStretch(1)
         self.whisper = QCheckBox("Adjust timings using auto-generated subtitles (Whisper)"); self.whisper.toggled.connect(lambda b: self._sub_set("whisper", b))
@@ -1011,6 +1014,7 @@ class Main(QMainWindow):
         self.sub_separate.toggled.connect(lambda b: self._sub_set("sub_separate", b))
         self.sub_emb_label = QLabel("Embedded")
         for r_, (lab, wid) in enumerate((("Source", self.sub_mode), ("Track name", self.sub_name),
+                                         ("Language", self.sub_lang_group),
                                          (self.sub_emb_label, self.sub_emb))):
             g.addWidget(lab if isinstance(lab, QLabel) else QLabel(lab), r_, 0); g.addWidget(wid, r_, 1)
         chk_row = QHBoxLayout(); chk_row.addWidget(self.whisper); chk_row.addSpacing(18)
@@ -1020,11 +1024,11 @@ class Main(QMainWindow):
                                "becomes SRT; picture subtitles (PGS) stay as they are")
         self.to_srt.toggled.connect(lambda b: (setattr(self.p, "subs_to_srt", b), self._save()))
         chk_row.addWidget(self.to_srt); chk_row.addStretch(1)
-        g.addLayout(chk_row, 3, 1)
+        g.addLayout(chk_row, 4, 1)
         g.setColumnStretch(1, 1)
         # folder mode: dub files on the left, the subtitle files lined up against them on the right
         self.sub_panel = QWidget(); ph = QHBoxLayout(self.sub_panel); ph.setContentsMargins(0, 0, 0, 0)
-        lv = QVBoxLayout(); lv.addWidget(QLabel("Dub files"))
+        lv = QVBoxLayout(); self.sub_left_label = QLabel("Dub files"); lv.addWidget(self.sub_left_label)
         self.sub_left = QListWidget(); self.sub_left.setSelectionMode(QAbstractItemView.NoSelection)
         lv.addWidget(self.sub_left)
         rv = QVBoxLayout(); rv.addWidget(QLabel("Subtitle files (drop files here; drag to reorder; Delete removes)"))
@@ -1101,6 +1105,8 @@ class Main(QMainWindow):
         out = []
         for k, d in enumerate(self.p.dubs):
             if kind == "audio":
+                if not Project.has_audio(d, self.rows):
+                    continue                  # a track of subtitles only: no audio to write
                 out.append((Project.dub_key(d), f"Dub · Track {k + 1}",
                             " · ".join(x for x in (f"{lang_name(d.lang)} ({d.lang})" if d.lang else "",
                                                    d.name or "name of the dub's track") if x)))
@@ -1452,7 +1458,7 @@ class Main(QMainWindow):
         self.sub_emb.setVisible(emb); self.sub_emb_label.setVisible(emb); self.sub_embed.setVisible(emb)
         if emb:
             sel_track = self.sub_sel.currentIndex() == 1
-            self.sub_lang_group.setVisible(not sel_track); self.sub_stream.setVisible(sel_track)
+            self.sub_stream.setVisible(sel_track)
             self._fill_sub_embed()
         if mode == "folder":
             self._fill_sub_lists()
@@ -1528,9 +1534,14 @@ class Main(QMainWindow):
             return
         d = self.p.dubs[i]
         order = Project.dub_order(d, self.rows)
+        only = not order                    # subtitles only: the rows are the reference episodes
+        if only:
+            order = [r["ref"] for r in self.rows]
+        self.sub_left_label.setText("Episodes" if only else "Dub files")
         self.sub_left.clear()
         for f in order:
-            it = QListWidgetItem(os.path.basename(f)); it.setToolTip(f); self.sub_left.addItem(it)
+            it = QListWidgetItem(Project.episode_of(f) if only else os.path.basename(f))
+            it.setToolTip(f); self.sub_left.addItem(it)
         self.sub_right.blockSignals(True); self.sub_right.set_paths(d.sub_files); self.sub_right.blockSignals(False)
 
     def _sub_files_changed(self):
@@ -1905,6 +1916,10 @@ class Main(QMainWindow):
         for k, d in rep.get("dubs", {}).items():
             v = d.get("verify", {})
             q = d.get("qa") or {}
+            if d.get("subtitle"):
+                parts.append(f"{k}: subtitles")
+                tips.append(f"{k}: {os.path.basename(d['subtitle'])}")
+                continue
             s = f"{k} max {v.get('max_ms', 0):.0f} ms"
             if q.get("line_match") is not None:
                 s += f", {q['line_match']:.0%} of lines successfully matched"

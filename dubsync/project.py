@@ -158,6 +158,28 @@ class Project:
                     out.append(p)
         return out
 
+    @staticmethod
+    def has_audio(dub, rows):
+        """Whether any episode has a dub file for this track (no files = subtitles only)."""
+        return any(r["dubs"].get(dub.label) for r in rows)
+
+    @staticmethod
+    def ref_episode(path):
+        """Episode number of a file: "S01E012" first (subtitle releases), else the usual guess."""
+        m = re.search(r"S(\d+)E(\d+)", os.path.basename(path), re.I)
+        return int(m.group(2)) if m else episode_number(os.path.basename(path))
+
+    def sub_only_map(self, dub, rows):
+        """{ref path: subtitle file} for a track with no dub audio: its files are lined up with
+        the reference episodes by episode number (they are already timed to the reference)."""
+        by_ep = {}
+        for p in dub.sub_files:
+            n = self.ref_episode(p)
+            if n is not None:
+                by_ep.setdefault(n, p)
+        return {r["ref"]: by_ep[self.ref_episode(r["ref"])]
+                for r in rows if self.ref_episode(r["ref"]) in by_ep}
+
     def sub_spec(self, dub, path, hardsub_dir, sub_map=None):
         if dub.sub_mode == "embedded":
             return f"embedded:{dub.sub_stream}"
@@ -178,15 +200,18 @@ class Project:
     def dub_key(d):
         return "dub:" + (re.sub(r"\W+", "", d.label.lower()) or "dub")
 
-    def output_layout(self):
+    def output_layout(self, rows=()):
         """Enabled tracks in output order, or None (default order) when never arranged."""
         if not self.track_layout:
             return None
         out = {kind: [e["key"] for e in self.track_layout.get(kind, []) if e.get("on", True)]
                for kind in ("audio", "subtitles")}
+        with_audio = {d.label for d in self.dubs if not rows or self.has_audio(d, rows)}
         for kind in out:                 # dubs added since: on, after the others
             known = {e["key"] for e in self.track_layout.get(kind, [])}
-            out[kind] += [self.dub_key(d) for d in self.dubs if self.dub_key(d) not in known]
+            out[kind] += [self.dub_key(d) for d in self.dubs
+                          if self.dub_key(d) not in known
+                          and ((kind == "subtitles" and d.sub_mode != "none") or d.label in with_audio)]
         return out
 
     def sub_paths(self, d, paths, hardsub_dir, sub_map, subs_of=None):
@@ -202,15 +227,25 @@ class Project:
 
     def jobs(self, rows, work_root, hardsub_dir, tracks_of=None, subs_of=None):
         """tracks_of(path) -> the file's audio tracks (languages.audio_tracks): picks each file's
-        track by language or number; a dub with no matching track is left out of that episode."""
+        track by language or number; a dub with no matching track is left out of that episode.
+        A track with no dub files carries subtitles only: those are timed to the reference and
+        muxed as they are, lined up with the episodes by number."""
         from .multi import MultiJob, Dub
         out = []
         maps = {d.label: dict(zip(self.dub_order(d, rows), d.sub_files)) for d in self.dubs}
+        only = {d.label: self.sub_only_map(d, rows) for d in self.dubs
+                if d.sub_mode == "folder" and not self.has_audio(d, rows)}
         for row in rows:
             dubs = []
             for d in self.dubs:
+                lab = re.sub(r"\W+", "", d.label.lower()) or "dub"
                 paths = row["dubs"].get(d.label) or []
                 if not paths:
+                    sp = only.get(d.label, {}).get(row["ref"])
+                    if sp:                   # subtitles only: no dub audio to sync or check
+                        dubs.append(Dub(label=lab, paths=[], name=d.sub_name or d.name.strip(),
+                                        lang=d.sub_lang or d.lang or "und", default=False,
+                                        sub_paths=[sp], sub_name=d.sub_name, save_sub=d.sub_separate))
                     continue
                 stream, lang, name = d.stream, d.lang or "und", d.name.strip()
                 if tracks_of is not None:
@@ -221,14 +256,14 @@ class Project:
                     if d.audio_mode == "track":
                         lang = t.get("lang") or d.lang or "und"
                     name = name or t.get("title", "")      # blank: keep the dub track's own name
-                dubs.append(Dub(label=re.sub(r"\W+", "", d.label.lower()) or "dub", paths=paths, name=name,
+                dubs.append(Dub(label=lab, paths=paths, name=name,
                                 lang=lang, default=d.default, stream=stream,
                                 sub_paths=self.sub_paths(d, paths, hardsub_dir, maps[d.label], subs_of),
                                 sub_name=d.sub_name, save_sub=d.sub_separate))
             if dubs:
                 out.append(MultiJob(row["out"], row["ref"], dubs, out_dir=self.out_folder or os.path.dirname(row["ref"]),
                                     overwrite=not self.out_folder, to_srt=self.subs_to_srt,
-                                    layout=self.output_layout(),
+                                    layout=self.output_layout(rows),
                                     work_dir=os.path.join(work_root, re.sub(r'[\\/:*?"<>|]', "_", row["out"])),
                                     gap_fill=self.gap_fill, whisper_model=self.whisper_model,
                                     use_whisper=any(d.whisper for d in self.dubs)))

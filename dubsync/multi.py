@@ -3,6 +3,7 @@ each from one or more files, each with its own CC subtitles -> one MKV."""
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -171,6 +172,18 @@ def _process(job, log, P, force):
     heard = {}                       # dub label -> its transcript text (cross-dub check)
     for d in job.dubs:
         R = {"paths": d.paths}
+        if not d.paths:              # subtitles only: already timed to the reference, muxed as they are
+            sp = next((p for p in d.sub_paths if p and os.path.isfile(p)), "")
+            R["subtitle"] = sp
+            if sp:
+                subtracks.append((sp, d.lang, d.sub_name, False)); s_keys.append(f"dub:{d.label}")
+                if d.save_sub:
+                    shutil.copyfile(sp, os.path.join(job.out_dir, f"{job.name}.{d.label}{os.path.splitext(sp)[1]}"))
+            R["ok"] = bool(sp)
+            if not sp:
+                R["qa"] = {"verdict": "check", "reasons": ["no subtitle file for this episode"]}
+            report["dubs"][d.label] = R
+            continue
         P.step(d.label, "decoding")
         n_p = len(d.paths)
         parts = [decode(p, stream=d.stream, cache_dir=cache, progress=lambda f, k=k: P.frac((k + f) / n_p))
@@ -288,6 +301,9 @@ def _process(job, log, P, force):
 def summary(r):
     parts = []
     for k, d in r.get("dubs", {}).items():
+        if not d.get("mapping"):
+            parts.append(f"{k}: subtitles" if d.get("subtitle") else k)
+            continue
         v = d.get("verify", {})
         bad = sum(c["fail"] for c in d.get("cuts", []))
         s = f"{k}: {len(d['mapping']['segments'])} seg, max {v.get('max_ms', 0):.0f} ms" + (f", {bad} cuts OFF" if bad else "")
