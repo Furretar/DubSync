@@ -12,7 +12,7 @@ I mainly use it to make Mandarin dubs of anime with matching subtitles, for dict
 
 ## Contact
 
-Add `furretar` on Discord.
+Email me at `wyattpetrock@gmail.com`.
 
 ---
 
@@ -126,9 +126,6 @@ Every episode gets a `report.json`, which is shown in the `Check` tab. These are
 
 ## Links
 
-<a href="https://nyaa.si/user/Furretar" target="_blank">
-  <img src="https://github.com/user-attachments/assets/bf0a6f97-e1d4-417e-b887-a323cb2f3390" height="50px" title="Nyaa">
-</a>
 <a href="https://www.youtube.com/@furretar6484" target="_blank">
   <img src="https://github.com/gauravghongde/social-icons/blob/master/SVG/Color/Youtube.svg" height="50px" title="YouTube">
 </a>
