@@ -6,13 +6,7 @@ DubSync automates the process of syncing dubbed audio tracks and extracting hard
 
 It uses music and sound effects to fingerprint sections of audio and sync them to another language track with high accuracy. Hardsubs are automatically detected, extracted, and OCR'd with Google Lens, using [Chrome Lens Py](https://github.com/bropines/chrome-lens-py).
 
-I mainly use it to make Mandarin dubs of anime with matching subtitles, for dictionary lookups and sentence mining. All finished subtitles are stored in the [Mandarin Subtitles Archive](https://github.com/Furretar/Mandarin-Subtitles-Archive), and the finished releases are uploaded to [nyaa](https://nyaa.si/user/Furretar).
-
----
-
-## Contact
-
-Email me at `wyattpetrock@gmail.com`.
+Finished subtitles for Mandarin are stored in the [Mandarin Subtitles Archive](https://github.com/Furretar/Mandarin-Subtitles-Archive).
 
 ---
 
@@ -26,30 +20,23 @@ Email me at `wyattpetrock@gmail.com`.
 
 ### Linux
 
-If you use Nix, just run `./run.sh`. It opens the GUI inside `shell.nix`, which contains every dependency.
-
-Otherwise, install Python 3.11 or newer, ffmpeg, and mkvtoolnix, then run:
+Install Python 3.11 or newer, ffmpeg, and mkvtoolnix, then run:
 
 ```
 pip install -r requirements.txt
 python DubSyncGUI.py
 ```
+---
 
 An NVIDIA GPU makes the Whisper step much faster, but everything also runs on the CPU.
 
----
-
 ## Usage
 
-### Step 1: Choosing Files
+Choose the video files you want to sync your dubbed audio to. You can drag them into the program with the `Reference Video` tab selected.
 
-Open the GUI with the `DubSync` shortcut, `./run.sh`, or `python DubSyncGUI.py`.
+Then, click the `Dubs Video/Audio` tab. You can drag in your dub files, either video or audio files. Or, you can choose a folder with the `Open Directory` button, or by pasting a directory into the `Choose a folder...` text box.
 
-#### Japanese
-
-The `Japanese` folder is the release you want to keep the video and audio from, usually a Blu-ray encode like [Judas](https://nyaa.si/user/Judas). Every track in it is kept, and the dubs are added on top.
-
-#### Dubs
+If your dubbed video files have multiple tracks, you can select a specific track by entering its `Language Code` or `Audio Track` number. If your language isn't listed in the drop down, you must use its language code. The `Code` must be in [ISO 639-3](https://iso639-3.sil.org/code_tables/639/data/all) format.
 
 You can add one or more folders of dubbed episodes under `Dubs`. Episodes are paired by the numbers in their filenames, and any pairing can be changed by hand if it's wrong.
 
@@ -121,6 +108,11 @@ Every episode gets a `report.json`, which is shown in the `Check` tab. These are
 2. Missing dub audio: anything longer than 20 seconds with no dub audio.
 3. Subtitles vs. speech: how many subtitle lines Whisper heard, how much speech has a subtitle, and repeated lines.
 4. Dubs disagree: if two dubs of the same episode share little of their speech, one of them is probably the wrong episode.
+
+---
+### Contact
+
+Email me at `wyattpetrock@gmail.com`.
 
 ---
 
