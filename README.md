@@ -85,18 +85,51 @@ Every episode gets a `report.json`, which is shown in the `Check` tab. These are
 
 ## CLI
 
-```
-python -m dubsync one --ref JP.mkv --dub DUB.mkv --sub DUB.srt --name "Show - 01"
-python -m dubsync batch --ref JP_FOLDER --dub DUB_FOLDER --sub SUB_FOLDER --out OUTPUT
-```
-If you only want the subtitles, you can extract them without syncing:
+Run these commands from the DubSync folder.
 
-```
-python tools/hsocr_batch.py VIDEO_FOLDER OUTPUT_FOLDER --workers 3
-python -m dubsync.hsocr VIDEO_OR_FOLDER OUTPUT_FOLDER
+### Syncing one episode
+
+For example, if you have a Japanese video, a Mandarin dub and an SRT file that matches the Mandarin audio, you can sync them with:
+
+```sh
+python -m dubsync one --ref "Japanese/001.mkv" --dub "Mandarin/001.mkv" --sub "Subtitles/001.srt" --name "Show - 001" --out "Synced"
 ```
 
-Each video becomes `OUTPUT_FOLDER/<video name>.srt`. Videos that already have an SRT are skipped, so you can stop a batch and start it again later. `--workers` sets how many videos are processed at once, each one uses about 4 CPU threads.
+This saves `Show - 001.mkv` and `Show - 001.zh-Hant.srt` in the `Synced` folder. If you only want to sync the audio, leave out `--sub`. You can also use an audio file for `--dub`. If your dub has multiple audio tracks, the CLI uses the first one.
+
+### Syncing a whole series
+
+Use `batch` with the same folders. DubSync pairs the files by episode number, so `Japanese/001.mkv`, `Mandarin/Show - 001.mka` and `Subtitles/001.srt` will all be paired together.
+
+```sh
+python -m dubsync batch --ref "Japanese" --dub "Mandarin" --sub "Subtitles" --series "Show" --out "Synced"
+```
+
+To sync just the first 3 episodes and episode 5, add `--episodes 1-3,5` to the command.
+
+These options work with both `one` and `batch`:
+
+- `--whisper off` skips the Whisper timing adjustments. The subtitles still follow the cuts made to the audio.
+- `--gap silence` fills gaps in the dub with silence. By default, DubSync fills them with the reference audio.
+- `--no-mux` skips creating the MKV. You can still save the synced SRT this way.
+- `--force` recalculates the audio sync. Use this if you replace an input file and reuse the same output name.
+
+### Extracting burned-in subtitles
+
+If you only want to extract the subtitles, you can give DubSync a single video or a folder of videos. It sends cropped subtitle images to Google Lens for OCR.
+
+```sh
+python -m dubsync.hsocr "Mandarin/001.mkv" "Subtitles"
+python -m dubsync.hsocr "Mandarin" "Subtitles" --workers 3
+```
+
+The first command creates `Subtitles/001.srt`. The second processes up to 3 videos at a time and skips any that already have an SRT in the output folder, so you can stop and resume a batch.
+
+For numbered MKV or MP4 files, you can also specify a range. For example, to extract episodes 5 through 12:
+
+```sh
+python tools/hsocr_batch.py "Mandarin" "Subtitles" --first 5 --last 12 --workers 3
+```
 
 ---
 
