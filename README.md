@@ -33,14 +33,17 @@ An NVIDIA GPU makes the Whisper step much faster, but everything also runs on th
 
 ## How to use
 
+#### Reference Video
 The video track for the final output is set in the `Reference Video` section. You can drag in the video files you want to sync your dubbed audio to. 
 
+#### Dubs Video/Audio
 The dubbed audio tracks are set in the `Dubs Video/Audio` tab. You can drag in your dub files, either video or audio files. Or, you can choose a folder with the `Open Directory` button, or by pasting a directory into the `Choose a folder...` text box.
 
 - If your dubbed video files have multiple tracks, you can select a specific track by entering its `Language Code` or `Audio Track` number. If your language isn't listed in the drop down, you must use its language code. The `Code` must be in [ISO 639-3](https://iso639-3.sil.org/code_tables/639/data/all) format. You can see which track is currently selected under the `Audio track used` column.
 
 - If you have another dub you want to sync at the same time, you can click the `New Track 1` drop down in the top left, and click `+Add Track`.
 
+#### Subtitles
 The subtitle tracks are set in the `Subtitles` section. You can set the track's name and language code in the final output.
 - If your subtitles are burned-in hardsubs, select the corresponding `New Track`, then `Extract burned-in subtitles` from the drop down. The subtitles will be automatically extracted and OCR'd with Google Lens' OCR using [Chrome Lens Py](https://github.com/bropines/chrome-lens-py).
 - If your subtitle files are embedded in your dub video files, select the corresponding `New Track`, then `Embedded in the dub files`. Select the correct track by its language code or track number, as explained above.
@@ -49,6 +52,15 @@ The subtitle tracks are set in the `Subtitles` section. You can set the track's 
 By default, DubSync will perform the same operations on the subtitles as the audio, so if your subtitle track was synced to your dub audio, it will stay synced. If you have `Subtitle files in a folder` selected, you can enable the option `Subtitles already synced to reference`, which will not attempt to sync your track. This way you can add an unrelated track in another language, for example.
 
 By default, `Adjust timings using auto-generated subtitles (Whisper)` is also enabled. DubSync will use [Whisper](https://github.com/openai/whisper) to generate a transcript of your dubbed audio after it is synced, and use those are reference to make adjustments to subtitle timings. You may disable if you wish.
+
+#### Manage Tracks
+You can adjust the tracks on your output files in the `Manage Tracks` section. Every track on your reference and dub files are added to the output file by default, so you can deselect whichever tracks you don't want.
+
+#### Sync & Mux
+You can start the syncing and muxing process in the `Sync & Mux` section. You can set an output folder with the `Open Directory` button or the text box. A lot of files are generated in the process of syncing. These files are automatically cached, so if you want to make a small adjustment, you can rerun the export very quickly. You can also manually clear the cache if needed.
+
+You can view each cut made in each episode in the process of syncing in the `Timeline` section. If you hover over a section, it will display the timestamps. If an episode couldn't sync properly or is missing a large section of audio, it will appear in the `Warnings` section. Logs can also be viewed in `Logs`.
+
 
 ---
 
