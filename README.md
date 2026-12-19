@@ -26,77 +26,49 @@ Install Python 3.11 or newer, ffmpeg, and mkvtoolnix, then run:
 pip install -r requirements.txt
 python DubSyncGUI.py
 ```
----
 
 An NVIDIA GPU makes the Whisper step much faster, but everything also runs on the CPU.
 
-## Usage
+---
 
-Choose the video files you want to sync your dubbed audio to. You can drag them into the program with the `Reference Video` tab selected.
+## How to use
 
-Then, click the `Dubs Video/Audio` tab. You can drag in your dub files, either video or audio files. Or, you can choose a folder with the `Open Directory` button, or by pasting a directory into the `Choose a folder...` text box.
+The video track for the final output is set in the `Reference Video` section. You can drag in the video files you want to sync your dubbed audio to. 
 
-If your dubbed video files have multiple tracks, you can select a specific track by entering its `Language Code` or `Audio Track` number. If your language isn't listed in the drop down, you must use its language code. The `Code` must be in [ISO 639-3](https://iso639-3.sil.org/code_tables/639/data/all) format.
+The dubbed audio tracks are set in the `Dubs Video/Audio` tab. You can drag in your dub files, either video or audio files. Or, you can choose a folder with the `Open Directory` button, or by pasting a directory into the `Choose a folder...` text box.
 
-You can add one or more folders of dubbed episodes under `Dubs`. Episodes are paired by the numbers in their filenames, and any pairing can be changed by hand if it's wrong.
+- If your dubbed video files have multiple tracks, you can select a specific track by entering its `Language Code` or `Audio Track` number. If your language isn't listed in the drop down, you must use its language code. The `Code` must be in [ISO 639-3](https://iso639-3.sil.org/code_tables/639/data/all) format. You can see which track is currently selected under the `Audio track used` column.
 
-Multiple dubs can be synced into the same file, for example `Mandarin (Taiwan)` and `Mandarin (Mainland)`. If two dubs of the same episode share very little of their speech, one of them is probably the wrong episode, and it will show up in the `Check` tab.
+- If you have another dub you want to sync at the same time, you can click the `New Track 1` drop down in the top left, and click `+Add Track`.
 
-#### Subtitles
+The subtitle tracks are set in the `Subtitles` section. You can set the track's name and language code in the final output.
+- If your subtitles are burned-in hardsubs, select the corresponding `New Track`, then `Extract burned-in subtitles` from the drop down. The subtitles will be automatically extracted and OCR'd with Google Lens' OCR using [Chrome Lens Py](https://github.com/bropines/chrome-lens-py).
+- If your subtitle files are embedded in your dub video files, select the corresponding `New Track`, then `Embedded in the dub files`. Select the correct track by its language code or track number, as explained above.
+- If you want to add a subtitle track from local files, select `Subtitle files in a folder` and drag them in.
 
-Each dub's subtitles can come from:
+By default, DubSync will perform the same operations on the subtitles as the audio, so if your subtitle track was synced to your dub audio, it will stay synced. If you have `Subtitle files in a folder` selected, you can enable the option `Subtitles already synced to reference`, which will not attempt to sync your track. This way you can add an unrelated track in another language, for example.
 
-1. SRT files in a folder, matched to the episodes by number
-2. A subtitle track inside the dub files
-3. The dub's burned-in subtitles, which are extracted while syncing
-
-### Step 2: Syncing
-
-Click `Sync && Mux` to process the selected episodes. With `Parallel processing` checked, several episodes run at once, each one uses about 3.5 GB of memory.
-
-The `Accuracy` tab shows how well each part of an episode lines up. Every finished episode is checked automatically, and the ones that need a look are listed in the `Check` tab (see Automatic Checks below).
-
-It can also be run from a terminal:
-
-```
-python -m dubsync one --ref JP.mkv --dub DUB.mkv --sub DUB.srt --name "Show - 01"
-python -m dubsync batch --ref JP_FOLDER --dub DUB_FOLDER --sub SUB_FOLDER --out OUTPUT
-```
-
-### Extracting Hardsubs Only
-
-If you only want the subtitles, you can extract them without syncing:
-
-```
-python tools/hsocr_batch.py VIDEO_FOLDER OUTPUT_FOLDER --workers 3
-python -m dubsync.hsocr VIDEO_OR_FOLDER OUTPUT_FOLDER
-```
-
-Each video becomes `OUTPUT_FOLDER/<video name>.srt`. Videos that already have an SRT are skipped, so you can stop a batch and start it again later. `--workers` sets how many videos are processed at once, each one uses about 4 CPU threads.
+By default, `Adjust timings using auto-generated subtitles (Whisper)` is also enabled. DubSync will use [Whisper](https://github.com/openai/whisper) to generate a transcript of your dubbed audio after it is synced, and use those are reference to make adjustments to subtitle timings. You may disable if you wish.
 
 ---
 
-## How It Works
-
-### Audio Track Syncing
-
-A dub replaces the voices, but the music and sound effects are usually kept the same. DubSync matches those instead of the speech, so it works for any language.
+## How it works / Advanced Details
 
 1. Pairs of spectral peaks are fingerprinted from both tracks, similar to how Shazam works.
 2. Every common frame rate ratio (23.976, 24, 25, 29.97) is tried, both as a resample and as a time stretch, then refined to catch slow drift. PAL releases are sped up 4%, so this happens a lot with older dubs.
 3. Each section of the dub gets its own offset, or is marked as not in the episode. This handles different starts, commercial breaks, cut or added scenes, and different openings.
 4. Offsets are measured down to the sample with cross-correlation (GCC-PHAT). Any section that is more than 30 ms off is split off and fixed separately.
 5. Sections the first pass couldn't place are aligned again on their own.
-6. Moments with no dub audio are filled with the original audio, EQ'd and volume matched to the dub, so there is no silence. The dub is also normalized to the original's loudness.
+6. Moments with no dub audio are filled with the reference audio. The dub is also normalized to the reference's loudness.
 
 The dub's subtitles go through the same mapping, and lines from parts of the dub that aren't in the episode are dropped. [Whisper](https://github.com/openai/whisper) then transcribes the synced dub, and the subtitle timings are corrected to match the speech.
 
 ### Hardsub Extraction
 
-1. About 100 frames from across the video are used to find where the subtitles are, and whether they are light text with a dark border or the reverse. There are no crop values to tune.
+1. About 100 frames from across the video are used to find the subtitles' location automatically, and whether they are light text with a dark border or the reverse.
 2. Every second frame of the subtitle area gets a text mask. Anything that stays lit for most of the episode, like a channel logo, is ignored. A subtitle starts when the mask appears or changes, and ends when it disappears, so timings are accurate to a frame or two.
-3. Each subtitle is cropped from several of its frames, the crops are stitched into large images, and Google Lens reads them in parallel.
-4. Noise is removed based on the episode's own script, so any language works. Duplicate lines are merged, and text that stays on screen, like name cards, is only kept once.
+3. Each subtitle is cropped from several of its frames, the crops are stitched into large images to increase throughput using Google Lens.
+4. Duplicate lines are merged, and text that stays on screen, like name cards, is only kept once.
 
 I tested it on 15 Chinese dubbed episodes against a Whisper transcript of the audio. It found 86.9% of the lines with 70.6% precision, VideoSubFinder with the same OCR got 86.3% and 71.8%. Most of the lower precision comes from on-screen text that isn't spoken, like credits and lyrics. A 480p episode takes about 30 to 60 seconds.
 
@@ -110,7 +82,25 @@ Every episode gets a `report.json`, which is shown in the `Check` tab. These are
 4. Dubs disagree: if two dubs of the same episode share little of their speech, one of them is probably the wrong episode.
 
 ---
-### Contact
+
+## CLI
+
+```
+python -m dubsync one --ref JP.mkv --dub DUB.mkv --sub DUB.srt --name "Show - 01"
+python -m dubsync batch --ref JP_FOLDER --dub DUB_FOLDER --sub SUB_FOLDER --out OUTPUT
+```
+If you only want the subtitles, you can extract them without syncing:
+
+```
+python tools/hsocr_batch.py VIDEO_FOLDER OUTPUT_FOLDER --workers 3
+python -m dubsync.hsocr VIDEO_OR_FOLDER OUTPUT_FOLDER
+```
+
+Each video becomes `OUTPUT_FOLDER/<video name>.srt`. Videos that already have an SRT are skipped, so you can stop a batch and start it again later. `--workers` sets how many videos are processed at once, each one uses about 4 CPU threads.
+
+---
+
+## Contact
 
 Email me at `wyattpetrock@gmail.com`.
 
